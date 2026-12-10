@@ -1999,6 +1999,7 @@ function p6m.standards.prompt_surface(g, s, opts)
   end)
 
   g:test("the SCM switch moves the prompt surface, never the output", {
+    covers = "docs/standards.md#scm-handoff",
     proves = "S1d's negative control: a guard wired around content instead of around the page "
       .. "would quietly ship a second, smaller render shape to whoever passes the switch. The "
       .. "switch is allowed to remove a QUESTION and nothing else",
