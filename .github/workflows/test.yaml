@@ -6,6 +6,10 @@ on:
     branches: [ main, dev ]
   pull_request:
 
+# Read-only token: the jobs only check out the repo and run the suite.
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Lint & self-test
