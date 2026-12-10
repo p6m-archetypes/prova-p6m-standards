@@ -1196,19 +1196,13 @@ end
 --- whose ci-library still stops at build has no publish step and no dispatch step for them to be
 --- consistent WITH, and that is a gap in the ci-library, not a disagreement in the overlay.
 ---@param opts { cd_spec: string? }?
-function p6m.empty.standards.cicd(g, project, s, opts)
-  local cd_spec = opts and opts.cd_spec
-
+--- The CI pipeline's four claims, held on any rendered project: the empty shapes' overlay
+--- (`p6m.empty.standards.cicd`) and every full shape's render (`p6m.standards.ci_parity`) carry
+--- the same ci-library pipeline, so one implementation proves both. `root(t)` is the project's
+--- directory, the one holding `.github/workflows/`.
+local function ci_pipeline(g, root)
   local function workflow(t)
-    return yaml.decode(fs.read(t:use(project).path .. "/.github/workflows/build.yaml"))
-  end
-
-  -- Named steps are found by the action they use, so a renamed step never silently stops being
-  -- checked (which a `name:` lookup would).
-  -- ci-libraries v1.5 (YP6M-3779) split the pipeline: `build` cuts and compiles, `image` builds
-  -- per platform on its native runner, `publish` assembles the manifest, releases and dispatches.
-  local function job_steps(t, name)
-    return (workflow(t).jobs[name] or {}).steps
+    return yaml.decode(fs.read(root(t) .. "/.github/workflows/build.yaml"))
   end
 
   local function step_using(steps, pattern)
@@ -1218,13 +1212,6 @@ function p6m.empty.standards.cicd(g, project, s, opts)
       end
     end
   end
-
-  g:test("the build workflow is a valid workflow", function(t)
-    local build = workflow(t)
-    -- `on:` is the YAML 1.1 boolean `true` once decoded — pin the trigger by that key
-    t:expect(build[true] or build["on"], "workflow triggers"):never():is_nil()
-    t:expect(build.jobs and build.jobs.build, "a `build` job"):never():is_nil()
-  end)
 
   g:test("the build workflow triggers once per change", {
     covers = "docs/standards.md#ci-single-trigger",
@@ -1240,39 +1227,6 @@ function p6m.empty.standards.cicd(g, project, s, opts)
     t:expect(table.concat(on.push.branches, ","), "push builds main only"):equals("main")
     t:expect(on.pull_request ~= nil, "pull_request builds the merge ref"):is_true()
     t:expect(on.workflow_dispatch ~= nil, "workflow_dispatch covers ad-hoc runs"):is_true()
-  end)
-
-  g:test("the build workflow names the application as its image", { promises = cd_spec }, function(t)
-    local env = workflow(t).env or {}
-    t:expect(env.IMAGE_NAME, "IMAGE_NAME"):equals(s.application)
-    t:expect(env.APPLICATION_NAME, "APPLICATION_NAME"):equals(s.application)
-  end)
-
-  g:test("the image job's build-push file names a Dockerfile the overlay rendered", {
-    promises = cd_spec,
-    proves = cd_spec == nil
-      and "E5: the publish step and the container build are two artifacts; CD dies on the seam"
-      or nil,
-  }, function(t)
-    local r = t:use(project)
-    local image = step_using(job_steps(t, "image"), "docker/build%-push%-action")
-    t:expect(image, "a docker/build-push-action step in the image job"):never():is_nil()
-    local path = image["with"]["file"]
-    t:expect(fs.exists(r.path .. "/" .. path), "Dockerfile " .. path .. " exists"):is_true()
-  end)
-
-  g:test("the manifest-dispatch directory is the application name", {
-    promises = cd_spec,
-    proves = cd_spec == nil
-      and "E5: directory-name is the path CD writes into in the manifests repo — a mismatch means"
-        .. " the pipeline is green and the deployment never updates"
-      or nil,
-  }, function(t)
-    local dispatch = step_using(job_steps(t, "publish"), "platform%-application%-manifest%-dispatch")
-    t:expect(dispatch, "a platform-application-manifest-dispatch step"):never():is_nil()
-    -- Both resolve through workflow env, which the sibling test pinned to the application name.
-    t:expect(dispatch["with"]["directory-name"], "directory-name"):equals("${{ env.APPLICATION_NAME }}")
-    t:expect(dispatch["with"]["image-name"], "image-name"):equals("${{ env.IMAGE_NAME }}")
   end)
 
   g:test("images build for the org's platforms on native runners, never qemu", {
@@ -1325,6 +1279,111 @@ function p6m.empty.standards.cicd(g, project, s, opts)
     t:expect(cut, "a cut-tag step in the build job"):never():is_nil()
     t:expect(cut["with"]["version-level"], "the cut step wires the input")
       :equals("${{ inputs.version-level || 'patch' }}")
+  end)
+
+  g:test("every org-owned action a workflow references resolves on its host", {
+    covers = "docs/standards.md#rendered-actions-resolve",
+    proves = "a pin's spelling can be held hermetically, but only the host knows whether the tag"
+      .. " EXISTS — promote.yaml shipped fleet-wide against an action with zero tags (2026-09-03)."
+      .. " Org-owned refs only: community actions are not ours to release, and the render already"
+      .. " fetches from the same network this asks one ls-remote per unique ref of",
+  }, function(t)
+    if not p6m.ci.actions_host_reachable() then
+      t:skip("github.com is unreachable from this environment — with no network, ref"
+        .. " resolvability has no honest answer either way")
+    end
+    local root = root(t)
+    local refs = {}
+    for _, wf in ipairs(fs.glob(root, ".github/workflows/*.yaml")) do
+      local doc = yaml.decode(fs.read(wf))
+      for _, job in pairs(doc.jobs or {}) do
+        for _, step in ipairs(job.steps or {}) do
+          if step.uses then
+            local repo, ref = step.uses:match("^([%w%-%._]+/[%w%-%._]+)@(.+)$")
+            if repo and (repo:find("^p6m%-actions/") or repo:find("^archetect%-actions/")) then
+              refs[repo .. "@" .. ref] = { repo = repo, ref = ref }
+            end
+          end
+        end
+      end
+    end
+    -- Probe before asserting: shell.run yields, and a yield cannot cross expect_all's C boundary.
+    local verdicts = {}
+    for key, r in pairs(refs) do
+      verdicts[key] = p6m.ci.action_ref_resolves(r.repo, r.ref)
+    end
+    t:expect_all(function()
+      for key, ok in pairs(verdicts) do
+        t:expect(ok, key .. " exists on its host"):is_true()
+      end
+    end)
+  end)
+
+end
+
+function p6m.empty.standards.cicd(g, project, s, opts)
+  local cd_spec = opts and opts.cd_spec
+
+  local function workflow(t)
+    return yaml.decode(fs.read(t:use(project).path .. "/.github/workflows/build.yaml"))
+  end
+
+  -- Named steps are found by the action they use, so a renamed step never silently stops being
+  -- checked (which a `name:` lookup would).
+  -- ci-libraries v1.5 (YP6M-3779) split the pipeline: `build` cuts and compiles, `image` builds
+  -- per platform on its native runner, `publish` assembles the manifest, releases and dispatches.
+  local function job_steps(t, name)
+    return (workflow(t).jobs[name] or {}).steps
+  end
+
+  local function step_using(steps, pattern)
+    for _, step in ipairs(steps or {}) do
+      if step.uses and step.uses:find(pattern) then
+        return step
+      end
+    end
+  end
+
+  g:test("the build workflow is a valid workflow", function(t)
+    local build = workflow(t)
+    -- `on:` is the YAML 1.1 boolean `true` once decoded — pin the trigger by that key
+    t:expect(build[true] or build["on"], "workflow triggers"):never():is_nil()
+    t:expect(build.jobs and build.jobs.build, "a `build` job"):never():is_nil()
+  end)
+
+  ci_pipeline(g, function(t) return t:use(project).path end)
+
+  g:test("the build workflow names the application as its image", { promises = cd_spec }, function(t)
+    local env = workflow(t).env or {}
+    t:expect(env.IMAGE_NAME, "IMAGE_NAME"):equals(s.application)
+    t:expect(env.APPLICATION_NAME, "APPLICATION_NAME"):equals(s.application)
+  end)
+
+  g:test("the image job's build-push file names a Dockerfile the overlay rendered", {
+    promises = cd_spec,
+    proves = cd_spec == nil
+      and "E5: the publish step and the container build are two artifacts; CD dies on the seam"
+      or nil,
+  }, function(t)
+    local r = t:use(project)
+    local image = step_using(job_steps(t, "image"), "docker/build%-push%-action")
+    t:expect(image, "a docker/build-push-action step in the image job"):never():is_nil()
+    local path = image["with"]["file"]
+    t:expect(fs.exists(r.path .. "/" .. path), "Dockerfile " .. path .. " exists"):is_true()
+  end)
+
+  g:test("the manifest-dispatch directory is the application name", {
+    promises = cd_spec,
+    proves = cd_spec == nil
+      and "E5: directory-name is the path CD writes into in the manifests repo — a mismatch means"
+        .. " the pipeline is green and the deployment never updates"
+      or nil,
+  }, function(t)
+    local dispatch = step_using(job_steps(t, "publish"), "platform%-application%-manifest%-dispatch")
+    t:expect(dispatch, "a platform-application-manifest-dispatch step"):never():is_nil()
+    -- Both resolve through workflow env, which the sibling test pinned to the application name.
+    t:expect(dispatch["with"]["directory-name"], "directory-name"):equals("${{ env.APPLICATION_NAME }}")
+    t:expect(dispatch["with"]["image-name"], "image-name"):equals("${{ env.IMAGE_NAME }}")
   end)
 
   -- The promotion tail. dev deploys automatically on merge (the dispatch step above); stg and prd
@@ -1402,44 +1461,6 @@ function p6m.empty.standards.cicd(g, project, s, opts)
     local dev = names[s.image_repository]
     t:expect(dev, "a kustomize image rename for " .. s.image_repository):never():is_nil()
     t:expect(dev.newName, "local image name"):equals(s.application)
-  end)
-
-  g:test("every org-owned action a workflow references resolves on its host", {
-    covers = "docs/standards.md#rendered-actions-resolve",
-    proves = "a pin's spelling can be held hermetically, but only the host knows whether the tag"
-      .. " EXISTS — promote.yaml shipped fleet-wide against an action with zero tags (2026-09-03)."
-      .. " Org-owned refs only: community actions are not ours to release, and the render already"
-      .. " fetches from the same network this asks one ls-remote per unique ref of",
-  }, function(t)
-    if not p6m.ci.actions_host_reachable() then
-      t:skip("github.com is unreachable from this environment — with no network, ref"
-        .. " resolvability has no honest answer either way")
-    end
-    local root = t:use(project).path
-    local refs = {}
-    for _, wf in ipairs(fs.glob(root, ".github/workflows/*.yaml")) do
-      local doc = yaml.decode(fs.read(wf))
-      for _, job in pairs(doc.jobs or {}) do
-        for _, step in ipairs(job.steps or {}) do
-          if step.uses then
-            local repo, ref = step.uses:match("^([%w%-%._]+/[%w%-%._]+)@(.+)$")
-            if repo and (repo:find("^p6m%-actions/") or repo:find("^archetect%-actions/")) then
-              refs[repo .. "@" .. ref] = { repo = repo, ref = ref }
-            end
-          end
-        end
-      end
-    end
-    -- Probe before asserting: shell.run yields, and a yield cannot cross expect_all's C boundary.
-    local verdicts = {}
-    for key, r in pairs(refs) do
-      verdicts[key] = p6m.ci.action_ref_resolves(r.repo, r.ref)
-    end
-    t:expect_all(function()
-      for key, ok in pairs(verdicts) do
-        t:expect(ok, key .. " exists on its host"):is_true()
-      end
-    end)
   end)
 
   g:test("every workflow step is pinned to a version", function(t)
@@ -1873,6 +1894,10 @@ function p6m.standards.ci_parity(g, project_fixture, spec)
     }
     t:expect(image, "CI-parity image (each CI command is a RUN layer)"):never():is_nil()
   end)
+
+  -- The same render carries the ci-library pipeline the empty shapes' overlay does: its claims
+  -- hold here too, so a full-shape archetype attests them with no change of its own.
+  ci_pipeline(g, function(t) return t:use(project_fixture):dir(spec.project_dir).path end)
 end
 
 -- ── The prompt surface: every archetype complies with one declared interface ─────────────────────
