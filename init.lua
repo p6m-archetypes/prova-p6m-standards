@@ -1504,6 +1504,7 @@ function p6m.empty.standards.prompt_surface(g, s, opts)
   end)
 
   g:test("the SCM switch moves the prompt surface, never the output", {
+    covers = "docs/standards.md#scm-handoff",
     proves = "S1d's negative control: a guard wired around content instead of around the page "
       .. "would quietly ship a second, smaller render shape to whoever passes the switch. The "
       .. "switch is allowed to remove a QUESTION and nothing else",
@@ -1772,7 +1773,12 @@ p6m.standards = {}
 function p6m.standards.api(g, sut_fixture, opts)
   opts = opts or {}
 
-  g:test("CRUD round-trips through the standard API", function(t)
+  g:test("CRUD round-trips through the standard API", {
+    covers = "docs/standards.md#simplified-identity",
+    proves = "S1: the entity answer is the CRUD subject the API exposes. The driver addresses the "
+      .. "service by the names p6m.identity derives from the same spec the render was answered "
+      .. "from, so a service that named its API from anything else fails here",
+  }, function(t)
     local sut = t:use(sut_fixture)
     local d = p6m.driver(sut)
 
@@ -1917,6 +1923,7 @@ function p6m.standards.prompt_surface(g, s, opts)
   local root = opts.root or "."
 
   g:test("renders from the declared answer key alone, with no defaults fallback", {
+    covers = "docs/standards.md#prompt-surface-conformance",
     proves = "archetect makes an unanswered prompt that has no default a hard error naming the key,"
       .. " so a REQUIRED answer the archetype's output never reads cannot hide behind -D",
   }, function(t)
@@ -1931,6 +1938,7 @@ function p6m.standards.prompt_surface(g, s, opts)
   end)
 
   g:test("composes only libraries whose prompts survive the declared vocabulary", {
+    covers = "docs/standards.md#prompt-surface-conformance",
     proves = "E2's other half: a DEFAULTED vestigial prompt renders perfectly and is invisible to"
       .. " the check above, so the bar is held on the declared composition surface instead",
   }, function(t)
@@ -1956,6 +1964,7 @@ function p6m.standards.prompt_surface(g, s, opts)
   end)
 
   g:test("composes the one identity library, so the surface has a single implementation", {
+    covers = "docs/standards.md#prompt-surface-conformance",
     proves = "S1: an archetype that asks for identity inline has its own copy of the contract, and"
       .. " the fleet's whole drift problem is copies of one contract",
   }, function(t)
@@ -2056,6 +2065,7 @@ function p6m.standards.layout(g, shape, opts)
   end
 
   g:test("declares only the fleet's page and section keys", {
+    covers = "docs/standards.md#layout-vocabulary",
     proves = "S1c: one vocabulary across thirty archetypes is what lets a wizard route on keys it "
       .. "knows; an archetype that invents `storage` where the fleet says `object_storage` renders "
       .. "a step no client recognises",
@@ -2082,6 +2092,7 @@ function p6m.standards.layout(g, shape, opts)
   end)
 
   g:test("declares every page its shape has prompts for", {
+    covers = "docs/standards.md#layout-vocabulary",
     proves = "S1c: a shape omits what it has no prompts for — but it may not drop a page it does "
       .. "have prompts for, which would bury those fields in whatever step came before",
   }, function(t)
@@ -2097,6 +2108,7 @@ function p6m.standards.layout(g, shape, opts)
   end)
 
   g:test("pins every key, so a wizard can route on it", {
+    covers = "docs/standards.md#layout-vocabulary",
     proves = "S1c: the hybrid drive re-derives between rounds and pages appear and disappear as "
       .. "branches open, so a client routes on `key`. The bare-string form lets archetect derive "
       .. "one from the title — and titles are display text that changes",
@@ -2117,6 +2129,7 @@ function p6m.standards.layout(g, shape, opts)
   end)
 
   g:test("stands down from source control when the caller owns it", {
+    covers = "docs/standards.md#scm-handoff",
     proves = "S1d: Ybor Studio's generator-service creates the repository itself, and answering "
       .. "`scm_provider = None` does not spare it the step — the page still derives, and Studio "
       .. "renders a form page that asks nothing. The `" .. p6m.SCM_SWITCH .. "` guard is what "
