@@ -565,8 +565,20 @@ The bar, held by `p6m.empty.standards.container_build`:
   carries `runtime_artifact` and its value, never a bare `COPY … not found`.
 - **local and prd are one build**, differing only in their header line.
 
-Docker-gated (`requires = { "docker" }`): a box without a daemon skips the build-and-boot half;
-the overlay CI profiles `must_run` docker so CI never does.
+Docker-gated (`requires = { "docker" }`): a box without a daemon skips the build-and-boot half.
+CI must never do that, so adopting E8 brings two E7-family guards, registered by
+`container_build` itself:
+
+- **The acceptance CI lane `must_run` docker.** The lane is the profile the acceptance workflow's
+  `prova-rs/run-action` step runs (its `profile:` input, or `--profile` in `args:`), else `[run]`.
+  Without the guarantee, a runner with no daemon skips every boot test and the suite still exits 0.
+- **The overlay's language has fixtures.** With none, no boot test and no wrong-artifact test is
+  registered, and E8 would look adopted on its static checks alone; instead a test named
+  `E8 has fixtures for <language>` fails, saying where the fixtures go.
+
+Both are held only for overlays that call `container_build`. An overlay that has not adopted E8
+yet rides the floating `v1` tag, and an unconditional E7 check would turn it red on the release
+that added it.
 
 ## 3. The plugin: `prova-p6m-standards` (require name `p6m`)
 

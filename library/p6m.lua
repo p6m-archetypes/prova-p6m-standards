@@ -220,11 +220,20 @@ function p6m.empty.standards.retrofit(g, s, opts) end
 --- divergent fixture app; nothing is copied out of the builder's /usr/local; a runtime_artifact the
 --- build did not produce fails naming the answer; local and prd agree below the header.
 --- A property of the archetype: invoke once, with any variant's spec. Docker-gated.
+--- Adopting it also holds the acceptance CI lane to `must_run` docker, and fails when the
+--- language has no fixtures (`opts.root`: the repo root, default ".").
 ---@param g any
 ---@param project prova.Fixture
 ---@param s p6m.OverlaySpec
----@param opts { source: string? }?
+---@param opts { source: string?, root: string? }?
 function p6m.empty.standards.container_build(g, project, s, opts) end
+
+--- E8's CI guarantee: does the lane the acceptance workflow runs (its profile, else [run])
+--- `must_run` docker? Returns the verdict and a reason naming the lane.
+---@param manifest table decoded prova.toml
+---@param workflow table decoded .github/workflows/acceptance.yaml
+---@return boolean ok, string why
+function p6m.empty.ci_guarantees_docker(manifest, workflow) end
 
 --- E8's fixture catalog for a language: exactly one default-shaped app, the rest divergent.
 ---@param language string
