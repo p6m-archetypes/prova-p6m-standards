@@ -1,0 +1,6 @@
+# Divergent, the way real retrofit targets are: a virtual workspace (no root package), the binary
+# in apps/daemon under a name unlike the application's, a repo target-dir (.cargo/config.toml),
+# and a `cargo install` build, whose default root is the base image's /usr/local/cargo/bin.
+[workspace]
+resolver = "2"
+members = ["apps/daemon", "libs/health"]

@@ -652,7 +652,7 @@ prova.describe("E8: the container build copies only what the build produced", fu
 			.. " a catalog with only the default shape would let the /usr/local bug pass again",
 	}, function(t)
 		t:expect_all(function()
-			for _, lang in ipairs({ "python" }) do
+			for _, lang in ipairs({ "python", "rust" }) do
 				local fixtures = p6m.empty.fixtures(lang)
 				local default, divergent = 0, 0
 				for _, f in ipairs(fixtures) do
