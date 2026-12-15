@@ -1,0 +1,11 @@
+# One crate at the repo root, no workspace and no `<project>_bin` member: the archetype generates
+# a workspace, so a Dockerfile that builds `-p <project>_bin` fails here. The binary is named after
+# the project, which is what the archetype's Dockerfile runs.
+[package]
+name = "__APP__"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "__APP__"
+path = "src/main.rs"
