@@ -1757,12 +1757,76 @@ local function render_over_fixture(t, s, fixture, overrides, opts)
   return dest
 end
 
+-- The profile the acceptance workflow runs prova under: run-action's `profile:` input, or a
+-- `--profile <name>` / `--profile=<name>` in its `args:`. nil = no profile, only [run].
+local function ci_profile(workflow)
+  for _, job in pairs((workflow and workflow.jobs) or {}) do
+    for _, step in ipairs(job.steps or {}) do
+      if step.uses and step.uses:find("^prova%-rs/run%-action@") then
+        local with = step["with"] or {}
+        if with.profile then return with.profile end
+        local args = tostring(with.args or "")
+        return args:match("%-%-profile[=%s]+(%S+)")
+      end
+    end
+  end
+end
+
+--- E8's CI guarantee: the lane the acceptance workflow runs must `must_run` docker, so a runner
+--- without a daemon FAILS rather than skipping E8's build-and-boot half and exiting green. The
+--- lane's must_run is its profile's, else [run]'s (a profile overlays [run]).
+---@param manifest table the decoded prova.toml
+---@param workflow table the decoded .github/workflows/acceptance.yaml
+---@return boolean ok, string why
+function p6m.empty.ci_guarantees_docker(manifest, workflow)
+  local profile = ci_profile(workflow)
+  local lane = profile and manifest.profiles and manifest.profiles[profile]
+  local where = profile and ("[profiles." .. profile .. "]") or "[run]"
+  local must_run = (lane and lane.must_run) or (manifest.run and manifest.run.must_run)
+  if profile and not (lane and lane.must_run) then
+    where = where .. " (or the [run] it overlays)"
+  end
+  for _, need in ipairs(must_run or {}) do
+    if tostring(need):match("^%s*docker%f[^%w_-]") then
+      return true, where .. " must_run docker"
+    end
+  end
+  return false, "the acceptance workflow runs prova under " .. where .. ", whose must_run does not"
+    .. ' list docker — add must_run = ["docker"] there, or a runner without a daemon skips E8\'s'
+    .. " build-and-boot tests and the suite still passes"
+end
+
 --- E8: the rendered production image BUILDS and the service STARTS, over a default-shaped and a
 --- divergent application of the overlay's language; the Dockerfile takes nothing from the builder's
 --- /usr/local; and an answer that disagrees with the build fails with a message naming the answer.
 --- A property of the archetype, not of a variant: invoke once, with any variant's spec.
----@param opts { source: string? }?
+--- Adopting E8 also brings two E7-family guards: a language with no fixtures fails rather than
+--- quietly running the static half alone, and the CI lane must `must_run` docker. Both are held
+--- only here, so an overlay that has not adopted E8 is not held to them.
+---@param opts { source: string?, root: string? }?
 function p6m.empty.standards.container_build(g, project, s, opts)
+  local root = (opts and opts.root) or "."
+  local fixtures = p6m.empty.fixtures(s.language)
+
+  if #fixtures == 0 then
+    g:test("E8 has fixtures for " .. s.language, { covers = "docs/standards.md#overlay-container-build" },
+      function()
+        error("no E8 fixtures for " .. s.language .. ": add a default-shaped and a divergent app under"
+          .. " fixtures/overlay/" .. s.language .. "/ and list them in p6m.empty.FIXTURES", 0)
+      end)
+  end
+
+  g:test("the acceptance CI lane must_run docker, so E8's build-and-boot half cannot skip", {
+    covers = "docs/standards.md#overlay-container-build",
+    proves = "E7 for an overlay that adopts E8: `requires = { \"docker\" }` skips on a runner without"
+      .. " a daemon, and a suite whose boot tests all skipped still exits 0",
+  }, function()
+    local ok, why = p6m.empty.ci_guarantees_docker(
+      toml.decode(fs.read(root .. "/prova.toml")),
+      yaml.decode(fs.read(root .. "/.github/workflows/acceptance.yaml")))
+    if not ok then error(why, 0) end
+  end)
+
   g:test("the runtime stage copies nothing out of the builder's /usr/local", {
     covers = "docs/standards.md#overlay-container-build",
     falsified_by = function(t)
@@ -1792,7 +1856,7 @@ function p6m.empty.standards.container_build(g, project, s, opts)
   end)
 
   local env_port = s.port_env_key
-  for _, fixture in ipairs(p6m.empty.fixtures(s.language)) do
+  for _, fixture in ipairs(fixtures) do
     g:test("the image builds and the service starts: " .. s.language .. "/" .. fixture.name, {
       covers = "docs/standards.md#overlay-container-build",
       requires = { "docker" },
@@ -1806,7 +1870,7 @@ function p6m.empty.standards.container_build(g, project, s, opts)
     end)
   end
 
-  local default = p6m.empty.fixtures(s.language)[1]
+  local default = fixtures[1]
   if default then
     g:test("a runtime_artifact the build did not produce fails, naming the answer", {
       covers = "docs/standards.md#overlay-container-build",

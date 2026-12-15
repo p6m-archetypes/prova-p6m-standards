@@ -651,8 +651,16 @@ prova.describe("E8: the container build copies only what the build produced", fu
 		proves = "AC: a service whose layout differs from the archetype's must build and start —"
 			.. " a catalog with only the default shape would let the /usr/local bug pass again",
 	}, function(t)
+		local languages = {}
+		for lang in pairs(p6m.empty.FIXTURES) do languages[#languages + 1] = lang end
+		table.sort(languages)
+		t:expect(#languages >= 1, "the catalog holds at least one language"):is_true()
 		t:expect_all(function()
+			-- the overlays that have adopted E8 so far: dropping one from the catalog is a regression
 			for _, lang in ipairs({ "python", "rust" }) do
+				t:expect(p6m.empty.FIXTURES[lang], lang .. " is in the catalog"):never():is_nil()
+			end
+			for _, lang in ipairs(languages) do
 				local fixtures = p6m.empty.fixtures(lang)
 				local default, divergent = 0, 0
 				for _, f in ipairs(fixtures) do
@@ -663,6 +671,127 @@ prova.describe("E8: the container build copies only what the build produced", fu
 				t:expect(divergent >= 1, lang .. " has a divergent fixture"):is_true()
 			end
 		end)
+	end)
+
+	-- container_build only REGISTERS tests; a recording group lets these see what it registered
+	-- and run a registered body directly, without docker or a render.
+	local function recording_group()
+		local g = { tests = {} }
+		function g:test(name, meta, fn)
+			if fn == nil then meta, fn = nil, meta end
+			self.tests[#self.tests + 1] = { name = name, meta = meta, fn = fn }
+		end
+		function g:find(pattern)
+			for _, test in ipairs(self.tests) do
+				if test.name:find(pattern, 1, true) then return test end
+			end
+		end
+		return g
+	end
+
+	local function overlay_spec(language)
+		return { language = language, label = language .. "-empty", port_env_key = "PORT",
+			service_port = 8080, management_port = 8081, answers = {} }
+	end
+
+	-- A repo root whose prova.toml and acceptance workflow are the given texts.
+	local function ci_root(t, manifest, workflow)
+		local root = t:tempdir("e8-ci-root")
+		fs.write(root .. "/prova.toml", manifest)
+		fs.write(root .. "/.github/workflows/acceptance.yaml", workflow)
+		return root
+	end
+
+	local WORKFLOW_CI = table.concat({
+		"jobs:",
+		"  acceptance:",
+		"    runs-on: ubuntu-latest",
+		"    steps:",
+		"      - uses: actions/checkout@v4",
+		"      - uses: prova-rs/run-action@v1",
+		"        with:",
+		"          profile: ci",
+	}, "\n")
+
+	prova.test("an overlay language with no fixtures gets a failing E8 test, not a quiet half", {
+		covers = "docs/standards.md#overlay-container-build",
+		proves = "an overlay that calls container_build before its language has fixtures would"
+			.. " otherwise register no boot tests and skip the wrong-artifact test, and still look"
+			.. " adopted on the two static checks alone",
+	}, function(t)
+		local g = recording_group()
+		p6m.empty.standards.container_build(g, nil, overlay_spec("cobol"))
+		local gap = g:find("E8 has fixtures for cobol")
+		t:expect(gap, "a test naming the missing fixtures"):never():is_nil()
+		local ok, err = pcall(gap.fn, nil)
+		t:expect(ok, "the gap test fails"):is_false()
+		t:expect(tostring(err), "…and says where fixtures go"):contains("fixtures/overlay/cobol/")
+		t:expect(g:find("the image builds and the service starts"), "no boot tests to run"):is_nil()
+	end)
+
+	prova.test("a language with fixtures registers its boot tests and no gap test", {
+		covers = "docs/standards.md#overlay-container-build",
+	}, function(t)
+		t:expect_all(function()
+			for lang in pairs(p6m.empty.FIXTURES) do
+				local g = recording_group()
+				p6m.empty.standards.container_build(g, nil, overlay_spec(lang))
+				t:expect(g:find("E8 has fixtures for"), lang .. ": no gap test"):is_nil()
+				for _, f in ipairs(p6m.empty.fixtures(lang)) do
+					t:expect(g:find("starts: " .. lang .. "/" .. f.name), lang .. "/" .. f.name .. " boot test")
+						:never():is_nil()
+				end
+				t:expect(g:find("a runtime_artifact the build did not produce"), lang .. ": wrong-artifact test")
+					:never():is_nil()
+			end
+		end)
+	end)
+
+	prova.test("the CI lane's must_run is read from the profile the acceptance workflow runs", {
+		covers = "docs/standards.md#overlay-container-build",
+	}, function(t)
+		local wf = yaml.decode(WORKFLOW_CI)
+		t:expect(p6m.empty.ci_guarantees_docker(
+			toml.decode('[profiles.ci]\nmust_run = ["docker"]'), wf), "profile ci must_run docker"):is_true()
+		t:expect(p6m.empty.ci_guarantees_docker(
+			toml.decode('[profiles.ci]\nmust_run = ["docker >= 24"]'), wf), "a version constraint"):is_true()
+		t:expect(p6m.empty.ci_guarantees_docker(
+			toml.decode('[run]\nmust_run = ["docker"]\n[profiles.ci]\njobs = 1'), wf),
+			"[run]'s guarantee, which the profile overlays"):is_true()
+		local ok, why = p6m.empty.ci_guarantees_docker(toml.decode('[profiles.ci]\njobs = 1'), wf)
+		t:expect(ok, "a ci profile without must_run"):is_false()
+		t:expect(why, "the reason names the lane"):contains("[profiles.ci]")
+		ok, why = p6m.empty.ci_guarantees_docker(
+			toml.decode('[profiles.ci]\nmust_run = ["dockerish"]'), wf)
+		t:expect(ok, "a capability that merely starts with docker"):is_false()
+		local args_wf = yaml.decode((WORKFLOW_CI:gsub("profile: ci", 'args: "-U --profile ci"')))
+		t:expect(p6m.empty.ci_guarantees_docker(
+			toml.decode('[profiles.ci]\nmust_run = ["docker"]'), args_wf), "--profile in args"):is_true()
+		local bare_wf = yaml.decode((WORKFLOW_CI:gsub("\n        with:\n          profile: ci", "")))
+		ok, why = p6m.empty.ci_guarantees_docker(toml.decode('[profiles.ci]\nmust_run = ["docker"]'), bare_wf)
+		t:expect(ok, "a workflow that runs no profile gets only [run]"):is_false()
+		t:expect(why, "the reason names [run]"):contains("[run]")
+	end)
+
+	prova.test("adopting E8 brings the CI must_run docker check, and it fails on a lane that would skip", {
+		covers = "docs/standards.md#overlay-container-build",
+		proves = "only an overlay that calls container_build is held to it, so the overlays still"
+			.. " riding the floating tag without E8 stay green on release; one that adopts E8 cannot"
+			.. " let its boot tests skip in CI on a runner without a daemon",
+	}, function(t)
+		local function lane_check(manifest)
+			local g = recording_group()
+			p6m.empty.standards.container_build(g, nil, overlay_spec("python"),
+				{ root = ci_root(t, manifest, WORKFLOW_CI) })
+			return g:find("must_run docker")
+		end
+		local good = lane_check('[profiles.ci]\nmust_run = ["docker"]')
+		t:expect(good, "the check is registered"):never():is_nil()
+		t:expect(pcall(good.fn, nil), "passes where the ci profile guarantees docker"):is_true()
+		local bad = lane_check('[profiles.ci]\njobs = 1')
+		local ok, err = pcall(bad.fn, nil)
+		t:expect(ok, "fails where the ci profile would let docker tests skip"):is_false()
+		t:expect(tostring(err), "naming must_run"):contains("must_run")
 	end)
 end)
 
