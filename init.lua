@@ -1665,6 +1665,19 @@ p6m.empty.FIXTURES = {
       answers = { build_command = "uv sync --locked --no-dev", runtime_artifact = "fixture-console" },
     },
   },
+  rust = {
+    { name = "cargo-build", answers = {} },
+    {
+      name = "workspace-install",
+      divergent = "YP6M-4395: a virtual workspace whose binary lives in apps/daemon under a name"
+        .. " unlike the app's, with a repo target-dir, built by `cargo install`, whose default"
+        .. " root is the base image's /usr/local/cargo/bin, not target/release",
+      answers = {
+        build_command = "cargo install --locked --path apps/daemon",
+        runtime_artifact = "fixture-daemon",
+      },
+    },
+  },
 }
 
 ---@param language string

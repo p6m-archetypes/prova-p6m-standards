@@ -1,0 +1,10 @@
+# Default-shaped: one crate whose binary is named after the application, built by the overlay's
+# default `cargo build --release` into target/release/<app>. It answers nothing.
+[package]
+name = "__APP__"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "__APP__"
+path = "src/main.rs"
