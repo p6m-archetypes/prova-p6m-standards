@@ -656,6 +656,10 @@ prova.describe("E8: the container build copies only what the build produced", fu
 		table.sort(languages)
 		t:expect(#languages >= 1, "the catalog holds at least one language"):is_true()
 		t:expect_all(function()
+			-- the overlays that have adopted E8 so far: dropping one from the catalog is a regression
+			for _, lang in ipairs({ "python", "rust" }) do
+				t:expect(p6m.empty.FIXTURES[lang], lang .. " is in the catalog"):never():is_nil()
+			end
 			for _, lang in ipairs(languages) do
 				local fixtures = p6m.empty.fixtures(lang)
 				local default, divergent = 0, 0
