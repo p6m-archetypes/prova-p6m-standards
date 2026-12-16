@@ -267,6 +267,45 @@ function p6m.empty.standards.rendering(g, project, s, opts) end
 ---@param opts { source: string?, root: string?, catalog: string[]? }?
 function p6m.empty.standards.archetype(g, s, opts) end
 
+------------------------------------------------------------------------------------------
+-- S8c — the production image builds for any service of the language (docs/standards.md)
+------------------------------------------------------------------------------------------
+
+p6m.standards = {}
+
+---@class p6m.ServiceFixture
+---@field name string
+---@field dir string       # absolute, inside this package's fixtures/service/<language>/
+---@field layout string    # how its layout differs from the archetype's
+---@field contract string  # all a layout-agnostic Dockerfile may assume about it
+---@field artifact { field: string, placeholder: string, declared_in: string }? # set where the contract names the artifact after the project
+
+--- S8c's fixture catalog: per language, the service fixtures laid out differently from the
+--- archetype's own project.
+---@type table<string, table[]>
+p6m.SERVICE_FIXTURES = {}
+
+---@param language string
+---@return p6m.ServiceFixture[]
+function p6m.service_fixtures(language) end
+
+--- A fixture file's text with `__APP__` / `__APP_SNAKE__` / `__APP_PASCAL__` replaced by the
+--- identity's kebab / snake / PascalCase project name.
+---@param text string
+---@param id p6m.Identity
+---@return string
+function p6m.fixture_text(text, id) end
+
+--- S8c, OPT-IN: the rendered production image builds and boots for the archetype's own project
+--- and for a differently laid-out service of the language; no Dockerfile copies out of the
+--- builder's /usr/local; a service that doesn't build the project-named artifact fails naming it.
+--- Invoke once per archetype with a HOLLOW spec (persistence/cache/messaging "None"). Docker-gated.
+---@param g any
+---@param project prova.Fixture a `p6m.render(s)` fixture
+---@param s table a `p6m.spec` result
+---@param opts { fixtures: p6m.ServiceFixture[]? }?
+function p6m.standards.container_build(g, project, s, opts) end
+
 --- E7's released-tag bar as a standing REMINDER (tag `p6m-pin`): DUE while the p6m pin rides a
 --- moving ref, silent on a released tag. Call once at FILE ROOT, beside — never inside — a group.
 ---@param opts { root: string? }?

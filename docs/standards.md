@@ -184,6 +184,63 @@ variant's production image, and the hollow (None) rendering is proven by a docke
 `docker.build` of its production Dockerfile. A rendered project's own unit tests belong to the
 rendered project's CI, not to the archetype's suite.
 
+### S8c — The production image builds for any service of the language (2026-12-15)
+<!-- claim: service-container-build -->
+S8 builds the production image from the archetype's own render, which is the one layout its
+Dockerfile can't get wrong. On 2026-12-15 every greenfield Python Dockerfile on main copied the
+builder's `/usr/local/lib/python3.12` and `/usr/local/bin/<project>`, and three of the four Rust
+ones installed their binary into `/usr/local/bin` and copied it from there (rust-service-basic
+builds `-p <project>_bin`, which only a workspace shaped like its own has). S8 can't see either,
+because the archetype's own build matches its own Dockerfile. A team whose service is laid out
+differently (a flat package, a single crate, a main package at the module root) gets a Dockerfile
+that fails on its first build. This is §2b's E8 for the greenfield shapes (YP6M-4395).
+
+The bar, held by `p6m.standards.container_build`:
+
+- **The image builds and the service starts for the archetype's own project** and for at least
+  one **differently laid-out service** of the same language and package manager, with readiness
+  answered on `MANAGEMENT_PORT` under the S3 port contract. The proof copies the rendered
+  `.platform/docker/` and `.dockerignore` onto a fixture service and nothing else of the render.
+  Fixtures ship in this package under `fixtures/service/<language>/`.
+- **No Dockerfile copies out of the builder's `/usr/local`**: prd always, local when it renders.
+  The Dockerfile, not the build, decides where build output lands.
+- **Where the runnable artifact is named after the project, a service that doesn't build it
+  fails with a message naming it.** The proof builds the fixture as a different project; a
+  build step must print the expected name, not stop at a bare `COPY … not found`.
+
+A differently laid-out service still promises something, or no Dockerfile could build it. Each
+fixture states the one contract it meets, and that contract is all the Dockerfile may assume:
+
+| Language | Package manager | Fixture | How its layout differs | The contract |
+|---|---|---|---|---|
+| python | uv | `flat-layout` | package at the repo root (no `src/`), hatchling backend | `pyproject.toml` declares a console script named `{project-name}`; `uv.lock` is committed |
+| rust | cargo | `single-crate` | one crate, no workspace, no `{project}_bin` member | a binary target named `{project-name}`; `Cargo.lock` is committed |
+| golang | go modules | `root-main` | main package at the module root, not `cmd/server` | exactly one main package |
+| typescript | pnpm | `build-dir` | `source/` compiled to `build/`, not `src/` to `dist/` | `package.json` has `build` and `start` scripts; `pnpm-lock.yaml` is committed |
+| java | maven | `single-module` | one module, not a reactor with `{project-name}-server` | `mvn package` builds exactly one executable jar (`Main-Class` in its manifest) |
+| dotnet | dotnet CLI | `root-project` | `Service.csproj` at the repo root, not `{ProjectName}/{ProjectName}.csproj` | one executable project whose assembly is `{ProjectName}` |
+
+The name-mismatch proof runs for the three languages whose contract names the artifact (python,
+rust, dotnet). For golang, typescript and java the contract doesn't involve the project name, so
+there is no name to get wrong.
+
+**Opt-in, because of the fleet ratchet.** Greenfield archetypes pin this package's floating `v1`
+tag, and every greenfield Python and Rust Dockerfile on main fails the divergent half. Nothing in
+the plugin calls `p6m.standards.container_build`: an archetype calls it from its own proofs in
+the PR that fixes its Dockerfile, so a release changes no archetype's result. A self-test fails
+if a shipped aggregate starts calling it. Once every greenfield archetype calls it, it can move
+into an aggregate.
+
+```lua
+-- proofs/standards.prova.lua, beside the S10 group (which already renders a hollow spec)
+prova.group(ci_spec.label .. ":image", { requires = { "docker" }, tags = { "standards" } }, function(g)
+  p6m.standards.container_build(g, ci_project, ci_spec)
+end)
+```
+
+Call it once per archetype with a **hollow** spec (persistence, cache and messaging `None`): the
+boot provisions no database. Docker-gated (`requires = { "docker" }`), like S8.
+
 ### S1c — The prompt surface has one layout vocabulary
 
 <!-- claim: layout-vocabulary -->
@@ -609,6 +666,7 @@ p6m.standards.runtime(t, sut, id)  -- S3-S7: env honored, logs, health, metrics,
   built on prova's topology network + `docker.build` primitives.
 - `p6m.standards.*` — the shared suites (api, runtime, docker, hygiene) each archetype's thin
   proof file invokes per variant (transport × persistence × name-shape).
+  `p6m.standards.container_build` (S8c) is opt-in, invoked once per archetype with a hollow spec.
 - `p6m.empty.*` — the overlay layer (E1–E8): `p6m.empty.spec{}` is the tactical-answer oracle,
   `p6m.empty.render` the shared render fixture, and `p6m.empty.standards.*` the suites the six
   `*-service-empty-archetype` repos invoke. Same discipline: expectations are a pure function of

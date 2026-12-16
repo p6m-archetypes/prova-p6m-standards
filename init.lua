@@ -1665,6 +1665,19 @@ p6m.empty.FIXTURES = {
       answers = { build_command = "uv sync --locked --no-dev", runtime_artifact = "fixture-console" },
     },
   },
+  rust = {
+    { name = "cargo-build", answers = {} },
+    {
+      name = "workspace-install",
+      divergent = "YP6M-4395: a virtual workspace whose binary lives in apps/daemon under a name"
+        .. " unlike the app's, with a repo target-dir, built by `cargo install`, whose default"
+        .. " root is the base image's /usr/local/cargo/bin, not target/release",
+      answers = {
+        build_command = "cargo install --locked --path apps/daemon",
+        runtime_artifact = "fixture-daemon",
+      },
+    },
+  },
 }
 
 ---@param language string
@@ -1682,14 +1695,46 @@ function p6m.empty.fixtures(language)
   return out
 end
 
--- Seed `dest` with a fixture app, substituting the application name.
-local function seed_fixture(fixture, dest, application)
-  for _, abs in ipairs(fs.glob(fixture.dir, "**/*")) do
+-- Copy every file under `from` into `dest`, passing each file's text through `rewrite`.
+local function copy_tree(from, dest, rewrite)
+  for _, abs in ipairs(fs.glob(from, "**/*")) do
     local ok, contents = pcall(fs.read, abs) -- directories raise; only files are copied
     if ok then
-      fs.write(dest .. "/" .. abs:sub(#fixture.dir + 2), (contents:gsub("__APP__", application)))
+      fs.write(dest .. "/" .. abs:sub(#from + 2), rewrite and rewrite(contents) or contents)
     end
   end
+end
+
+-- Seed `dest` with a fixture app, substituting the application name.
+local function seed_fixture(fixture, dest, application)
+  copy_tree(fixture.dir, dest, function(text)
+    return (text:gsub("__APP__", application))
+  end)
+end
+
+-- Build `dest`'s production Dockerfile, run it with `env`, and expect readiness on the management
+-- port. The container's logs ride the failure message, because a service that never became ready
+-- usually said why on stdout.
+local function builds_and_boots(t, dest, tag, ports, env, management_port)
+  local image = docker.build{ context = dest, dockerfile = ".platform/docker/prd/Dockerfile", tag = tag }
+  local c = docker.run{ image = image, ports = ports, env = env }
+  t:defer(function() c:stop() end)
+  local ok, err = pcall(http.wait_for,
+    "http://127.0.0.1:" .. c:host_port(management_port) .. "/health/readiness", { timeout = "60s" })
+  t:expect(ok, "readiness on MANAGEMENT_PORT — " .. tostring(err) .. "\n" .. tostring(c:logs()))
+    :is_true()
+end
+
+-- What a failed build's steps PRINTED (BuildKit's `#<step> <secs> …` output lines), never the
+-- echoed RUN command: the error also quotes the failing command's source text, which would name
+-- whatever the Dockerfile names whether or not the step ever explains itself.
+local function printed_by_steps(build_error)
+  local printed = {}
+  for line in tostring(build_error):gmatch("[^\n]+") do
+    local out = line:match("^%s*#%d+ %d+%.%d+ (.*)$")
+    if out then printed[#printed + 1] = out end
+  end
+  return table.concat(printed, "\n")
 end
 
 -- The overlay rendered over a fixture app: the tactical answers, with the container-build pair
@@ -1818,21 +1863,10 @@ function p6m.empty.standards.container_build(g, project, s, opts)
       proves = fixture.divergent or "the archetype's defaults containerize a default-shaped app",
     }, function(t)
       local dest = render_over_fixture(t, s, fixture, nil, opts)
-      local image = docker.build{
-        context = dest,
-        dockerfile = ".platform/docker/prd/Dockerfile",
-        tag = "p6m-e8-" .. s.language .. "-" .. fixture.name .. ":latest",
-      }
-      local c = docker.run{
-        image = image,
-        ports = { s.service_port, s.management_port },
-        env = { [env_port] = tostring(s.service_port), MANAGEMENT_PORT = tostring(s.management_port) },
-      }
-      t:defer(function() c:stop() end)
-      local ok, err = pcall(http.wait_for,
-        "http://127.0.0.1:" .. c:host_port(s.management_port) .. "/health/readiness", { timeout = "60s" })
-      t:expect(ok, "readiness on MANAGEMENT_PORT — " .. tostring(err) .. "\n" .. tostring(c:logs()))
-        :is_true()
+      builds_and_boots(t, dest, "p6m-e8-" .. s.language .. "-" .. fixture.name .. ":latest",
+        { s.service_port, s.management_port },
+        { [env_port] = tostring(s.service_port), MANAGEMENT_PORT = tostring(s.management_port) },
+        s.management_port)
     end)
   end
 
@@ -1851,15 +1885,7 @@ function p6m.empty.standards.container_build(g, project, s, opts)
         tag = "p6m-e8-" .. s.language .. "-wrong-artifact:latest",
       })
       t:expect(ok, "the build fails"):is_false()
-      -- Match only what the step PRINTED (BuildKit's `#<step> <secs> …` output lines), never the
-      -- echoed RUN command: the error also quotes the failing command's source text, which names
-      -- the answer whether or not the step ever explains itself.
-      local printed = {}
-      for line in tostring(err):gmatch("[^\n]+") do
-        local out = line:match("^%s*#%d+ %d+%.%d+ (.*)$")
-        if out then printed[#printed + 1] = out end
-      end
-      local said = table.concat(printed, "\n")
+      local said = printed_by_steps(err)
       t:expect(said, "the step printed a message naming the answer"):contains("runtime_artifact")
       t:expect(said, "…and its value"):contains("e8-never-built")
     end)
@@ -2143,6 +2169,210 @@ function p6m.standards.ci_parity(g, project_fixture, spec)
   -- The same render carries the ci-library pipeline the empty shapes' overlay does: its claims
   -- hold here too, so a full-shape archetype attests them with no change of its own.
   ci_pipeline(g, function(t) return t:use(project_fixture):dir(spec.project_dir).path end)
+end
+
+-- ── S8c: the production image builds for any service of the language (YP6M-4395) ────────────────
+--
+-- S8 builds the production image from the archetype's own render, which is the one layout a
+-- greenfield Dockerfile can't get wrong. On 2026-12-15 the greenfield Python and Rust Dockerfiles
+-- on main copied the builder's /usr/local or built a workspace member only their own layout has,
+-- and S8 couldn't see it. S8c copies the rendered Dockerfiles onto a service of the same language
+-- and package manager whose layout differs, and builds and boots that too.
+--
+-- FLEET RATCHET: nothing in this file calls `p6m.standards.container_build`; an archetype opts in
+-- from its own proofs, in the PR that makes its Dockerfile hold the bar. Archetypes ride the
+-- floating v1 tag, so wiring it into a shipped aggregate would turn every unfixed archetype red on
+-- release. A hermetic self-test holds that line.
+
+--- S8c's fixture catalog: per language, small services laid out differently from what the
+--- archetype generates, each meeting the `contract` a layout-agnostic Dockerfile may rely on. In a
+--- fixture file, `__APP__`, `__APP_SNAKE__` and `__APP_PASCAL__` become the project's name in that
+--- casing (`p6m.fixture_text`). `artifact` is set where the contract names the runnable artifact
+--- after the project: it says which identity field, where the fixture declares it, and with which
+--- placeholder.
+p6m.SERVICE_FIXTURES = {
+  python = {
+    {
+      name = "flat-layout",
+      layout = "the package sits at the repo root (no src/) and is built by hatchling",
+      contract = "pyproject.toml declares a console script named after the project; uv.lock is committed",
+      artifact = { field = "project_name", placeholder = "__APP__", declared_in = "pyproject.toml" },
+    },
+  },
+  rust = {
+    {
+      name = "single-crate",
+      layout = "one crate at the repo root: no workspace, no `<project>_bin` member",
+      contract = "a binary target named after the project; Cargo.lock is committed",
+      artifact = { field = "project_name", placeholder = "__APP__", declared_in = "Cargo.toml" },
+    },
+  },
+  golang = {
+    {
+      name = "root-main",
+      layout = "the main package sits at the module root, not under cmd/server",
+      contract = "the module has exactly one main package",
+    },
+  },
+  typescript = {
+    {
+      name = "build-dir",
+      layout = "tsc compiles source/ into build/ (not src/ into dist/), entry build/main.js",
+      contract = "package.json has `build` and `start` scripts; pnpm-lock.yaml is committed",
+    },
+  },
+  java = {
+    {
+      name = "single-module",
+      layout = "one Maven module at the repo root, not a reactor with a `<project>-server` module",
+      contract = "`mvn package` builds exactly one executable jar (Main-Class in its manifest)",
+    },
+  },
+  dotnet = {
+    {
+      name = "root-project",
+      layout = "one Service.csproj at the repo root, not `<Project>/<Project>.csproj`",
+      contract = "one executable project whose assembly is named after the project (PascalCase)",
+      artifact = { field = "ProjectName", placeholder = "__APP_PASCAL__", declared_in = "Service.csproj" },
+    },
+  },
+}
+
+---@param language string
+---@return { name: string, dir: string, layout: string, contract: string, artifact: table|nil }[]
+function p6m.service_fixtures(language)
+  local out = {}
+  for _, f in ipairs(p6m.SERVICE_FIXTURES[language] or {}) do
+    out[#out + 1] = {
+      name = f.name,
+      dir = PACKAGE_ROOT .. "/fixtures/service/" .. language .. "/" .. f.name,
+      layout = f.layout,
+      contract = f.contract,
+      artifact = f.artifact,
+    }
+  end
+  return out
+end
+
+--- A fixture file's text with the placeholders replaced by `id`'s names: `__APP__` kebab,
+--- `__APP_SNAKE__` snake, `__APP_PASCAL__` PascalCase.
+---@param text string
+---@param id table a `p6m.identity`
+---@return string
+function p6m.fixture_text(text, id)
+  return (text
+    :gsub("__APP_SNAKE__", id.project_snake)
+    :gsub("__APP_PASCAL__", id.ProjectName)
+    :gsub("__APP__", id.project_name))
+end
+
+-- A fixture service named `id`, carrying the rendered project's Dockerfiles and .dockerignore and
+-- nothing else of the render: anything more would smuggle the archetype's layout back in.
+local function fixture_with_rendered_dockerfiles(t, root, fixture, id, name)
+  local dest = t:tempdir(name)
+  copy_tree(fixture.dir, dest, function(text) return p6m.fixture_text(text, id) end)
+  copy_tree(root .. "/.platform/docker", dest .. "/.platform/docker")
+  if fs.exists(root .. "/.dockerignore") then
+    fs.write(dest .. "/.dockerignore", fs.read(root .. "/.dockerignore"))
+  end
+  return dest
+end
+
+-- The identity the wrong-artifact proof builds the fixture as: a service the rendered Dockerfile
+-- was NOT rendered for.
+local DECOY = p6m.identity{ project = "never-built-service" }
+
+--- S8c: the rendered production image builds and the service starts for the archetype's own
+--- project AND for a differently laid-out service of the same language and package manager; no
+--- Dockerfile copies out of the builder's /usr/local; and where the artifact is named after the
+--- project, a service that doesn't build it fails with a message naming it.
+---
+--- OPT-IN: call it from the archetype's proofs once its Dockerfile holds the bar. Invoke once per
+--- archetype, with a HOLLOW spec (persistence, cache and messaging "None") and its render: the
+--- boot has no database to reach. `opts.fixtures` replaces the language's catalog entries.
+---@param g any
+---@param project any a `p6m.render(s)` fixture
+---@param s table a `p6m.spec` result, hollow
+---@param opts { fixtures: table[]? }?
+function p6m.standards.container_build(g, project, s, opts)
+  opts = opts or {}
+  assert(s.persistence == "None" and s.cache == "None" and s.messaging == "None",
+    "p6m.standards.container_build boots the image with no resources: pass a hollow spec"
+      .. " (persistence, cache and messaging \"None\"), e.g. the one the S10 ci_parity group renders")
+  local fixtures = opts.fixtures or p6m.service_fixtures(s.language)
+  assert(#fixtures > 0, "p6m.standards.container_build: no S8c fixture for language " .. tostring(s.language))
+
+  local ports = { p6m.SERVICE_PORT, p6m.MANAGEMENT_PORT }
+  local env = p6m.env_contract(s.id, s.transport, {
+    [s.transport == "grpc" and "GRPC_PORT" or "SERVER_PORT"] = tostring(p6m.SERVICE_PORT),
+    MANAGEMENT_PORT = tostring(p6m.MANAGEMENT_PORT),
+  })
+  local tag_prefix = "p6m-s8c-" .. s.language .. "-" .. (s.transport or s.shape) .. "-"
+  local function rendered(t)
+    return t:use(project):dir(s.project_dir).path
+  end
+
+  g:test("no Dockerfile copies out of the builder's /usr/local", {
+    covers = "docs/standards.md#service-container-build",
+    falsified_by = function(t)
+      local df = rendered(t) .. "/.platform/docker/prd/Dockerfile"
+      fs.write(df, fs.read(df) .. "\nCOPY --from=builder /usr/local/bin/app /usr/local/bin/app\n")
+    end,
+  }, function(t)
+    local root = rendered(t)
+    t:expect_all(function()
+      for _, kind in ipairs({ "prd", "local" }) do
+        local path = root .. "/.platform/docker/" .. kind .. "/Dockerfile"
+        if kind == "prd" or fs.exists(path) then
+          local hits = p6m.copies_from_usr_local(fs.read(path))
+          t:expect(#hits, kind .. " Dockerfile copies out of /usr/local:\n  " .. table.concat(hits, "\n  "))
+            :equals(0)
+        end
+      end
+    end)
+  end)
+
+  g:test("the image builds and the service starts: " .. s.language .. " (the archetype's own project)", {
+    covers = "docs/standards.md#service-container-build",
+    requires = { "docker" },
+  }, function(t)
+    builds_and_boots(t, rendered(t), tag_prefix .. "own:latest", ports, env, p6m.MANAGEMENT_PORT)
+  end)
+
+  for _, fixture in ipairs(fixtures) do
+    g:test("the image builds and the service starts: " .. s.language .. "/" .. fixture.name, {
+      covers = "docs/standards.md#service-container-build",
+      requires = { "docker" },
+      proves = "a service laid out differently from the archetype's own (" .. fixture.layout
+        .. ") whose only promise is the contract: " .. fixture.contract,
+    }, function(t)
+      local dest = fixture_with_rendered_dockerfiles(t, rendered(t), fixture, s.id,
+        s.label .. ":s8c:" .. fixture.name)
+      builds_and_boots(t, dest, tag_prefix .. fixture.name .. ":latest", ports, env, p6m.MANAGEMENT_PORT)
+    end)
+
+    if fixture.artifact then
+      local expected = s.id[fixture.artifact.field]
+      g:test("a service that does not build " .. expected .. " fails, naming it: " .. fixture.name, {
+        covers = "docs/standards.md#service-container-build",
+        requires = { "docker" },
+        proves = "AC: nothing the Dockerfile expects can disagree with the build in a way that"
+          .. " surfaces only as a bare `COPY … not found` — the check names what it looked for",
+      }, function(t)
+        assert(DECOY[fixture.artifact.field] ~= expected, "the decoy must differ from the project")
+        local dest = fixture_with_rendered_dockerfiles(t, rendered(t), fixture, DECOY,
+          s.label .. ":s8c:" .. fixture.name .. ":decoy")
+        local ok, err = pcall(docker.build, {
+          context = dest,
+          dockerfile = ".platform/docker/prd/Dockerfile",
+          tag = tag_prefix .. fixture.name .. "-decoy:latest",
+        })
+        t:expect(ok, "the build fails"):is_false()
+        t:expect(printed_by_steps(err), "a build step printed a message naming " .. expected)
+          :contains(expected)
+      end)
+    end
+  end
 end
 
 -- ── The prompt surface: every archetype complies with one declared interface ─────────────────────

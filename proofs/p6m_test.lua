@@ -656,6 +656,10 @@ prova.describe("E8: the container build copies only what the build produced", fu
 		table.sort(languages)
 		t:expect(#languages >= 1, "the catalog holds at least one language"):is_true()
 		t:expect_all(function()
+			-- the overlays that have adopted E8 so far: dropping one from the catalog is a regression
+			for _, lang in ipairs({ "python", "rust" }) do
+				t:expect(p6m.empty.FIXTURES[lang], lang .. " is in the catalog"):never():is_nil()
+			end
 			for _, lang in ipairs(languages) do
 				local fixtures = p6m.empty.fixtures(lang)
 				local default, divergent = 0, 0
@@ -788,5 +792,77 @@ prova.describe("E8: the container build copies only what the build produced", fu
 		local ok, err = pcall(bad.fn, nil)
 		t:expect(ok, "fails where the ci profile would let docker tests skip"):is_false()
 		t:expect(tostring(err), "naming must_run"):contains("must_run")
+	end)
+end)
+
+-- S8c (YP6M-4395): a greenfield service archetype's production Dockerfile must build and boot any
+-- service of its language and package manager, not only the project the archetype generated.
+-- These hold the fixture catalog the build-and-boot bar copies the rendered Dockerfile onto, the
+-- name substitution that makes a fixture the project's own service, and the fleet-ratchet guard —
+-- hermetic, no docker.
+prova.describe("S8c: the production image builds for any service of the language", function()
+	local LANGUAGES = { "python", "rust", "golang", "typescript", "java", "dotnet" }
+
+	prova.test("every greenfield language has a differently laid-out service fixture", {
+		covers = "docs/standards.md#service-container-build",
+		proves = "AC: a service whose layout differs from the archetype's must build and start, per"
+			.. " language and package manager — the archetype's own render alone is what let the"
+			.. " /usr/local copies pass",
+	}, function(t)
+		t:expect_all(function()
+			for _, lang in ipairs(LANGUAGES) do
+				local fixtures = p6m.service_fixtures(lang)
+				t:expect(#fixtures >= 1, lang .. " has a fixture"):is_true()
+				for _, f in ipairs(fixtures) do
+					local where = lang .. "/" .. f.name
+					t:expect(fs.exists(f.dir), where .. " fixture dir"):is_true()
+					t:expect(f.layout, where .. " says how its layout differs"):is_truthy()
+					t:expect(f.contract, where .. " states the service contract it meets"):is_truthy()
+				end
+			end
+		end)
+	end)
+
+	prova.test("a fixture whose artifact carries the project's name spells it with a placeholder", {
+		covers = "docs/standards.md#service-container-build",
+		proves = "the artifact a name-keyed Dockerfile runs (console script, binary, assembly) must"
+			.. " be named after the project being proven, or the fixture can only pass by coincidence",
+	}, function(t)
+		t:expect_all(function()
+			for _, lang in ipairs(LANGUAGES) do
+				for _, f in ipairs(p6m.service_fixtures(lang)) do
+					if f.artifact then
+						local where = lang .. "/" .. f.name
+						t:expect(f.artifact.field, where .. " names an identity field"):is_truthy()
+						local declared = fs.read(f.dir .. "/" .. f.artifact.declared_in)
+						t:expect(declared, where .. ": " .. f.artifact.declared_in .. " names the artifact")
+							:contains(f.artifact.placeholder)
+					end
+				end
+			end
+		end)
+	end)
+
+	prova.test("fixture placeholders take the project's names in every casing", {
+		covers = "docs/standards.md#service-container-build",
+	}, function(t)
+		local id = p6m.identity{ project = "user-details-service", entity = "user-details" }
+		t:expect(p6m.fixture_text("__APP__ __APP_SNAKE__ __APP_PASCAL__ __APP__", id))
+			:equals("user-details-service user_details_service UserDetailsService user-details-service")
+	end)
+
+	prova.test("no shipped aggregate calls the S8c check, so a release cannot turn the fleet red", {
+		covers = "docs/standards.md#service-container-build",
+		proves = "fleet ratchet: archetypes ride the floating v1 tag, and the greenfield Python and"
+			.. " Rust Dockerfiles on main on 2026-12-15 fail S8c. The check is opt-in — an archetype"
+			.. " calls p6m.standards.container_build from its own proofs in the PR that fixes its"
+			.. " Dockerfile — and stays that way until the fleet holds it",
+	}, function(t)
+		local src = fs.read("init.lua")
+		local calls = 0
+		for _ in src:gmatch("p6m%.standards%.container_build%(") do
+			calls = calls + 1
+		end
+		t:expect(calls, "init.lua mentions p6m.standards.container_build( only where it defines it"):equals(1)
 	end)
 end)

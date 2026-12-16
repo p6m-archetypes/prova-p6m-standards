@@ -1,0 +1,12 @@
+<!-- One project file at the repo root, named Service.csproj, with no <Project>/<Project>.csproj
+     directory: the archetype generates that directory, so a Dockerfile that restores it fails here.
+     The assembly is named after the project, which is what the archetype's Dockerfile runs. -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>__APP_PASCAL__</AssemblyName>
+    <RootNamespace>Fixture</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
