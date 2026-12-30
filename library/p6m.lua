@@ -272,4 +272,67 @@ function p6m.empty.standards.archetype(g, s, opts) end
 ---@param opts { root: string? }?
 function p6m.pin_reminder(opts) end
 
+-- p6m.rest — the REST transport contract (docs/design/transports/rest.md, YP6M-5208)
+
+---@class p6m.RestLanguage
+---@field setup string      # the setup action, e.g. "p6m-actions/dotnet-setup@v1"
+---@field cut_tag string    # the cut-tag action
+---@field build string      # the build action
+---@field build_with table<string, any>? # build inputs the contract requires (tests on)
+---@field deploy_weekday integer? # the deploy loop's weekly night, cron day (1 = Monday)
+
+p6m.rest = {}
+---@type table<string, p6m.RestLanguage>
+p6m.rest.LANGUAGES = {}
+---@type string[]
+p6m.rest.DEPLOY_STEPS = {}
+---@type string
+p6m.rest.DEPLOY_PACKAGE = ""
+--- The deploy loop's night per language, as a cron day (1 = Monday … 6 = Saturday).
+---@type table<string, integer>
+p6m.rest.DEPLOY_WEEKDAYS = {}
+---@type integer
+p6m.rest.DEPLOY_HOUR = 6
+---@type string
+p6m.rest.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
+---@type string
+p6m.rest.DEPLOY_SWITCH = "deploy-loop"
+---@type string
+p6m.rest.LIVE_CLAIM = ""
+--- Live probes by claim id: `(sut) -> findings`.
+---@type table<string, fun(sut: table): string[]>
+p6m.rest.probes = {}
+--- Hermetic checks by claim id: `(root, spec?, language?) -> findings`.
+---@type table<string, fun(root: string, spec: table?, language: p6m.RestLanguage?): string[]>
+p6m.rest.checks = {}
+
+--- A language's row: a key of `p6m.rest.LANGUAGES`, or a row passed through. Errors by name.
+---@param language string|p6m.RestLanguage
+---@return p6m.RestLanguage
+function p6m.rest.language(language) end
+
+--- Boot a second container from the sut's image and env, SIGTERM it, read the exit code.
+---@param t any
+---@param sut { image: string, env: table<string,string>, network: string? }
+---@return string[] findings
+function p6m.rest.graceful_stop(t, sut) end
+
+--- The deploy loop's live half in this package: always raises (its proof is switch-gated).
+function p6m.rest.deploy_loop_live(t) end
+
+--- §1 API probes against a booted REST sut (persistence selected).
+function p6m.rest.api(g, sut_fixture) end
+--- §2 runtime contract: the live sut plus the rendered manifest and Dockerfile.
+function p6m.rest.runtime(g, sut_fixture, project_fixture, spec) end
+--- §3 the rendered CI's shape.
+---@param language string|p6m.RestLanguage
+function p6m.rest.ci(g, project_fixture, spec, language) end
+--- §4 the deploy loop, on the archetype repository: on demand, scheduled, the suite, the gate.
+---@param root string?
+---@param language string|p6m.RestLanguage
+function p6m.rest.deploy_loop(g, root, language) end
+--- The whole REST contract in one call.
+---@param o { language: string|p6m.RestLanguage, spec: table, sut: any, project: any, root: string? }
+function p6m.rest.contract(g, o) end
+
 return p6m
