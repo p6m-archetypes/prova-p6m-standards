@@ -580,6 +580,54 @@ Both are held only for overlays that call `container_build`. An overlay that has
 yet rides the floating `v1` tag, and an unconditional E7 check would turn it red on the release
 that added it.
 
+## 2c. The repository standard — R1–R9 (YP6M-5206, 2026-12-29)
+
+§2 and §2b hold what an archetype **renders**. This section holds what every **repository** in the
+ecosystem carries, whatever it renders: the service archetypes, the `*-ci-library` and
+`*-resource-*-library` repos, and the `p6m-actions` actions. It comes from the Prova
+standardization epic (YP6M-5205), whose seven decisions (Jimmie, 2026-12-29) it turns into rules:
+
+1. Prova floats: the latest backwards-compatible release, automatically. When one breaks us, we fix
+   it forward.
+2. Claims everywhere, a new high bar: every repo states what it guarantees and proves each claim.
+3. Correctness: every transport in every language proves it deploys (the deploy loop).
+4. One release path, through p6m.
+5. Consistency where practical.
+6. No unused actions: an action is used by the rendered CI, where it can be managed, claimed and
+   tested, or it is retired.
+7. Archetect 3 only.
+
+<!-- claim: repository-standard -->
+A repository adopts the bar with one call, `p6m.standards.repository(g, { kind = "archetype" })`
+(or `"library"`, `"action"`), and each rule below becomes one test that names the change it needs.
+
+| Rule | Id | Applies to | The bar |
+|---|---|---|---|
+| R1 | `prova-floats` | all | The suite runs on `prova-rs/run-action@v1` with no `version:`. The engine version lives in run-action, which tracks every Prova release (decision 1). |
+| R2 | `prova-floor` | all | `[requires] prova = ">= 0.30"` or later. |
+| R3 | `claims-declared` | all | The manifest declares `[[specs.source]]` (claims in `docs/design`), holding at least one `<!-- claim: id -->` anchor. |
+| R4 | `claims-held-in-ci` | all | CI runs `prova attest` (every claim proven) and `prova specs backfill` (every proof backed by a claim). |
+| R5 | `one-release-path` | all | Releases go through `p6m-actions/repository-release@v1`, not `archetect-actions/repository-release` (decision 4; immutable tags are YP6M-5182's). |
+| R6 | `checkout-major` | all | `actions/checkout` is on the fleet's one major, `p6m.repo.CHECKOUT` (`@v5` today). A new major is a deliberate, fleet-wide bump of that one value, not drift. |
+| R7 | `no-dev-trigger` | all | No workflow triggers on `dev`. The branch is retired (YP6M-4859). |
+| R8 | `pin-heeded` | archetypes | `[profiles.ci] heed = ["p6m-pin"]`, so CI fails on a branch-pinned standards plugin instead of only reminding. |
+| R9 | `archetect-3` | archetypes | `archetype.yaml` requires Archetect 3. Archetect reads a bare `"3.4.3"` as `^3.4.3`, so that form passes. |
+
+The values that move (`p6m.repo.CHECKOUT`, `p6m.repo.PROVA_FLOOR`, `p6m.repo.RELEASE`) are named once,
+in `init.lua`. Changing one is a release of this package that every adopting repo picks up on its
+next run.
+
+Not mechanical, and held by review and the per-transport contracts (YP6M-5208 to YP6M-5210)
+instead:
+- **Deploy loop (decision 3).** Every transport's archetype in every language runs
+  `prova-p6m-deploy-loop` on a schedule and on demand. It deploys to a real cluster, so it isn't a
+  per-PR check.
+- **Consistency (decision 5).** Action names, inputs and majors line up across languages where
+  practical. Where they differ, the difference is written down with its reason.
+- **Unused actions (decision 6).** YP6M-5213 settles each action the rendered CI doesn't call.
+- **Where the manifest lives.** At the repo root, or in `.prova/` where the root is the product
+  (an action's `action.yml`). Both are read.
+
 ## 3. The plugin: `prova-p6m-standards` (require name `p6m`)
 
 Everything is **parameterized by the same answers given to the archetype** — expectations are a
@@ -631,6 +679,8 @@ prova.group("rust-empty overlay: the archetype itself", function(g)
   p6m.empty.standards.archetype(g, overlay)            -- E2, E7: properties of the repo
 end)
 ```
+- `p6m.standards.repository(g, { kind })` — §2c, the repository standard (R1–R9). `p6m.repo.check(root,
+  kind)` answers the same findings as data, for a sweep across the fleet.
 - **Cross-language meta-proof (this repo's own suite):** render *N languages* of the same
   transport with the same answers and diff the reflected API surfaces against each other — the
   literal "indistinguishable" proof, held here so it can't drift per-repo.

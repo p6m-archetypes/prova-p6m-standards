@@ -2033,6 +2033,247 @@ end
 
 p6m.standards = {}
 
+-- ── R1–R9: the repository standard (YP6M-5205 / YP6M-5206) ──────────────────────────────────────
+--
+-- What every archetype, CI library, resource library and p6m action REPOSITORY carries, whatever
+-- it renders (docs/standards.md §2c). Each rule is a pure function of a checked-out tree that
+-- answers a list of findings (strings, each naming what to change); `p6m.standards.repository`
+-- turns each rule into one test, so a repo adopts the whole bar with one call and its failures
+-- name the rule they break. The values that move (the checkout major, the prova floor) are named
+-- once, here.
+
+p6m.repo = {}
+p6m.repo.RUN_ACTION = "prova-rs/run-action@v1"
+p6m.repo.CHECKOUT = "actions/checkout@v5"
+p6m.repo.RELEASE = "p6m-actions/repository-release@v1"
+p6m.repo.PROVA_FLOOR = { 0, 30 }
+p6m.repo.ARCHETECT_MAJOR = 3
+p6m.repo.KINDS = { archetype = true, library = true, action = true }
+
+--- The suite's manifest: the repo root's prova.toml, or .prova/prova.toml where the root is the
+--- product (an action's action.yml). nil when there is none.
+function p6m.repo.manifest_path(root)
+  for _, rel in ipairs({ "/prova.toml", "/.prova/prova.toml" }) do
+    if fs.exists(root .. rel) then return root .. rel end
+  end
+  return nil
+end
+
+--- Every workflow under .github/workflows, as { name = <file name>, doc = <decoded yaml> }.
+function p6m.repo.workflows(root)
+  local out = {}
+  for _, pattern in ipairs({ ".github/workflows/*.yaml", ".github/workflows/*.yml" }) do
+    for _, path in ipairs(fs.glob(root, pattern)) do
+      out[#out + 1] = { name = path:match("([^/]+)$"), doc = yaml.decode(fs.read(path)) }
+    end
+  end
+  table.sort(out, function(a, b) return a.name < b.name end)
+  return out
+end
+
+local function each_step(wfs, fn)
+  for _, wf in ipairs(wfs) do
+    local names = {}
+    for name in pairs(wf.doc.jobs or {}) do names[#names + 1] = name end
+    table.sort(names)
+    for _, job in ipairs(names) do
+      for _, step in ipairs(wf.doc.jobs[job].steps or {}) do fn(wf, job, step) end
+    end
+  end
+end
+
+local function version_at_least(req, floor)
+  -- The lower bound of a `>= X.Y[.Z]` requirement; anything else names no floor.
+  local major, minor = tostring(req or ""):match(">=%s*(%d+)%.(%d+)")
+  if not major then return false end
+  major, minor = tonumber(major), tonumber(minor)
+  return major > floor[1] or (major == floor[1] and minor >= floor[2])
+end
+
+p6m.repo.rules = {}
+
+--- R1: the suite floats on run-action@v1 and pins no engine version.
+p6m.repo.rules["prova-floats"] = function(root)
+  local findings, seen = {}, false
+  each_step(p6m.repo.workflows(root), function(wf, job, step)
+    if step.uses and step.uses:find("^prova%-rs/run%-action@") then
+      seen = true
+      if step.uses ~= p6m.repo.RUN_ACTION then
+        findings[#findings + 1] = wf.name .. " (" .. job .. ") uses " .. step.uses
+          .. "; use " .. p6m.repo.RUN_ACTION .. " so the suite follows the latest compatible Prova"
+      end
+      if step["with"] and step["with"].version then
+        findings[#findings + 1] = wf.name .. " (" .. job .. ") pins `version: "
+          .. tostring(step["with"].version) .. "`; remove it, run-action@v1 carries the engine"
+      end
+    end
+  end)
+  if not seen then
+    findings[#findings + 1] = "no workflow runs the suite on " .. p6m.repo.RUN_ACTION
+  end
+  return findings
+end
+
+--- R2: the manifest requires a current Prova.
+p6m.repo.rules["prova-floor"] = function(root)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml (at the root or in .prova/)" } end
+  local m = toml.decode(fs.read(path))
+  local req = m.requires and m.requires.prova
+  if not version_at_least(req, p6m.repo.PROVA_FLOOR) then
+    return { "[requires] prova is " .. (req and ('"' .. req .. '"') or "unset") .. "; require \">= "
+      .. p6m.repo.PROVA_FLOOR[1] .. "." .. p6m.repo.PROVA_FLOOR[2] .. "\"" }
+  end
+  return {}
+end
+
+--- R3: claims are declared and there is at least one.
+p6m.repo.rules["claims-declared"] = function(root)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml (at the root or in .prova/)" } end
+  local m = toml.decode(fs.read(path))
+  local sources = (m.specs and m.specs.source) or {}
+  if #sources == 0 then
+    return { "no [[specs.source]] in " .. path:sub(#root + 2) .. "; declare the claims in docs/design" }
+  end
+  -- Specs paths resolve against the repository root, also from the `.prova/` nook.
+  local base = root
+  local count = 0
+  for _, src in ipairs(sources) do
+    local dir = base .. "/" .. (src.path or "")
+    local files = fs.exists(dir) and (dir:match("%.md$") and { dir } or fs.glob(dir, "**/*.md")) or {}
+    for _, f in ipairs(files) do
+      for _ in fs.read(f):gmatch("<!%-%- claim: [%w%-_]+") do count = count + 1 end
+    end
+  end
+  if count == 0 then return { "the declared specs hold no `<!-- claim: id -->` anchor" } end
+  return {}
+end
+
+--- R4: CI holds the claims both ways: every claim proven, every proof backed by a claim.
+p6m.repo.rules["claims-held-in-ci"] = function(root)
+  local attest, backfill = false, false
+  each_step(p6m.repo.workflows(root), function(_, _, step)
+    local run = step.run or ""
+    if run:find("prova attest") then attest = true end
+    if run:find("prova specs backfill") then backfill = true end
+  end)
+  local findings = {}
+  if not attest then findings[#findings + 1] = "no CI step runs `prova attest` (every claim proven)" end
+  if not backfill then
+    findings[#findings + 1] = "no CI step runs `prova specs backfill` (every proof backed by a claim)"
+  end
+  return findings
+end
+
+--- R5: one release path.
+p6m.repo.rules["one-release-path"] = function(root)
+  local findings, seen = {}, false
+  each_step(p6m.repo.workflows(root), function(wf, job, step)
+    if step.uses and step.uses:find("/repository%-release@") then
+      seen = true
+      if step.uses ~= p6m.repo.RELEASE then
+        findings[#findings + 1] = wf.name .. " (" .. job .. ") releases through " .. step.uses
+          .. "; use " .. p6m.repo.RELEASE
+      end
+    end
+  end)
+  if not seen then findings[#findings + 1] = "no workflow releases through " .. p6m.repo.RELEASE end
+  return findings
+end
+
+--- R6: one checkout major across the fleet.
+p6m.repo.rules["checkout-major"] = function(root)
+  local findings = {}
+  each_step(p6m.repo.workflows(root), function(wf, job, step)
+    if step.uses and step.uses:find("^actions/checkout@") and step.uses ~= p6m.repo.CHECKOUT then
+      findings[#findings + 1] = wf.name .. " (" .. job .. ") uses " .. step.uses .. "; use "
+        .. p6m.repo.CHECKOUT
+    end
+  end)
+  return findings
+end
+
+--- R7: no trigger on a branch the org retired (`dev`, YP6M-4859).
+p6m.repo.rules["no-dev-trigger"] = function(root)
+  local findings = {}
+  for _, wf in ipairs(p6m.repo.workflows(root)) do
+    local on = wf.doc[true] or wf.doc["on"]
+    for _, event in ipairs({ "push", "pull_request" }) do
+      local branches = type(on) == "table" and type(on[event]) == "table" and on[event].branches
+      for _, b in ipairs(branches or {}) do
+        if b == "dev" then
+          findings[#findings + 1] = wf.name .. " triggers " .. event .. " on `dev`, a retired branch"
+        end
+      end
+    end
+  end
+  return findings
+end
+
+--- R8 (archetypes): the standards pin is enforced in CI, not only reminded.
+p6m.repo.rules["pin-heeded"] = function(root)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml (at the root or in .prova/)" } end
+  local m = toml.decode(fs.read(path))
+  local ci = m.profiles and m.profiles.ci
+  for _, tag in ipairs((ci and ci.heed) or {}) do
+    if tag == "p6m-pin" then return {} end
+  end
+  return { "[profiles.ci] doesn't heed p6m-pin; add heed = [\"p6m-pin\"] so CI fails on a branch pin" }
+end
+
+--- R9 (archetypes): Archetect 3 is the supported major.
+p6m.repo.rules["archetect-3"] = function(root)
+  local path = root .. "/archetype.yaml"
+  if not fs.exists(path) then return { "no archetype.yaml" } end
+  local doc = yaml.decode(fs.read(path))
+  local req = doc.requires and doc.requires.archetect
+  local major = req and tostring(req):match("(%d+)")
+  if tonumber(major) ~= p6m.repo.ARCHETECT_MAJOR then
+    return { "requires.archetect is " .. (req and ('"' .. tostring(req) .. '"') or "unset")
+      .. "; require Archetect " .. p6m.repo.ARCHETECT_MAJOR }
+  end
+  return {}
+end
+
+p6m.repo.APPLIES = {
+  archetype = { "prova-floats", "prova-floor", "claims-declared", "claims-held-in-ci",
+    "one-release-path", "checkout-major", "no-dev-trigger", "pin-heeded", "archetect-3" },
+  library = { "prova-floats", "prova-floor", "claims-declared", "claims-held-in-ci",
+    "one-release-path", "checkout-major", "no-dev-trigger" },
+  action = { "prova-floats", "prova-floor", "claims-declared", "claims-held-in-ci",
+    "one-release-path", "checkout-major", "no-dev-trigger" },
+}
+
+--- Every finding for a repo of `kind`, as { rule = <id>, finding = <text> }.
+function p6m.repo.check(root, kind)
+  assert(p6m.repo.KINDS[kind], "kind must be archetype, library or action, not " .. tostring(kind))
+  local out = {}
+  for _, id in ipairs(p6m.repo.APPLIES[kind]) do
+    for _, f in ipairs(p6m.repo.rules[id](root)) do out[#out + 1] = { rule = id, finding = f } end
+  end
+  return out
+end
+
+--- §2c as tests: one per rule that applies to `kind`, each covering its claim in this package's
+--- docs/standards.md, so `prova attest` upstream can ask whether the repo met it.
+---@param opts { root: string?, kind: "archetype"|"library"|"action" }
+function p6m.standards.repository(g, opts)
+  opts = opts or {}
+  local root, kind = opts.root or ".", opts.kind
+  assert(p6m.repo.KINDS[kind], "p6m.standards.repository: kind must be archetype, library or action")
+  for _, id in ipairs(p6m.repo.APPLIES[kind]) do
+    g:test("R: " .. id, { proves = "docs/standards.md §2c, " .. id }, function(t)
+      local findings = p6m.repo.rules[id](root)
+      t:expect_all(function()
+        for _, f in ipairs(findings) do t:expect(f, "finding"):is_nil() end
+      end)
+    end)
+  end
+end
+
+
 --- S2: the same semantic CRUD script, through whatever transport the sut speaks. `persisted` is an
 --- optional hook `(t, display_name, expected_count)` the caller supplies to cross-check rows where
 --- they land (schema naming is the service's own business; counting is the caller's).
