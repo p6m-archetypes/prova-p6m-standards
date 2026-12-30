@@ -364,6 +364,11 @@ on:
         description: "Skip teardown."
         type: boolean
         default: false
+  schedule:
+    - cron: "0 6 * * 1"
+concurrency:
+  group: e2e-deploy-loop
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -375,6 +380,8 @@ jobs:
         with:
           profile: e2e
           args: "-U"
+      - name: Attest the live deploy-loop claim
+        run: prova attest p6m:docs/design/transports/rest.md#rest-deploy-loop-live
 ]]
 
 local MANIFEST = [[
@@ -382,22 +389,53 @@ local MANIFEST = [[
 prova = ">= 0.30"
 
 [run]
-proofs = ["proofs"]
+proofs = ["proofs", "e2e"]
 
 [profiles.e2e]
 proofs = ["e2e"]
 jobs = 1
+switches = ["deploy-loop"]
 
 [dependencies]
 deploy   = "p6m-archetypes/prova-p6m-deploy-loop@v1"
 ]]
 
+local ACCEPTANCE = [[
+name: Acceptance
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    name: Prova
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: prova-rs/run-action@v1
+        with:
+          profile: ci
+      - name: Attest every claim (the live deploy loop reports GATED)
+        run: prova attest --gated=warn
+]]
+
 local STEPS = { "preflight", "render", "push", "build", "release", "platform", "argo_appears",
   "argo_healthy", "deployment_healthy", "digest_deployed", "pods_stable" }
 
-local function suite_with(steps)
+local LIVE = "p6m:docs/design/transports/rest.md#rest-deploy-loop-live"
+
+-- An e2e suite registering `steps`; `opts` overrides the flow's switch and covers (false drops one).
+local function suite_with(steps, opts)
+  opts = opts or {}
+  local switch = opts.switch == nil and "deploy-loop" or opts.switch
+  local covers = opts.covers == nil and LIVE or opts.covers
+  local flow_opts = { "serial = true" }
+  if switch then flow_opts[#flow_opts + 1] = 'switch = "' .. switch .. '"' end
+  if covers then flow_opts[#flow_opts + 1] = 'covers = "' .. covers .. '"' end
   local lines = { 'local deploy = require("deploy")', "local run = deploy.new_run(cfg, \"deploy-loop\")",
-    'prova.flow("deploy-loop", {}, function(f)' }
+    'prova.flow("deploy-loop", { ' .. table.concat(flow_opts, ", ") .. " }, function(f)" }
   for _, s in ipairs(steps) do lines[#lines + 1] = '  deploy.step(f, run, "' .. s .. '")' end
   lines[#lines + 1] = "end)"
   return table.concat(lines, "\n") .. "\n"
@@ -408,6 +446,7 @@ local function archetype_repo(t, name, edits)
   local files = {
     ["prova.toml"] = MANIFEST,
     [".github/workflows/e2e.yaml"] = E2E,
+    [".github/workflows/acceptance.yaml"] = ACCEPTANCE,
     ["e2e/deploy_loop_test.lua"] = suite_with(STEPS),
   }
   for k, v in pairs(edits or {}) do
@@ -427,7 +466,7 @@ SWAPPED[4], SWAPPED[5] = SWAPPED[5], SWAPPED[4]
 local LOOP_CASES = {
   { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = sub("on:\n", "on:\n  push:\n    branches: [main]\n") },
     says = "push", label = "a loop on every push" },
-  { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = sub("on:\n  workflow_dispatch:\n    inputs:\n      keep_resources:\n        description: \"Skip teardown.\"\n        type: boolean\n        default: false\n", "on:\n  schedule:\n    - cron: \"0 6 * * *\"\n") },
+  { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = sub("  workflow_dispatch:\n    inputs:\n      keep_resources:\n        description: \"Skip teardown.\"\n        type: boolean\n        default: false\n", "") },
     says = "workflow_dispatch", label = "a loop nobody can start by hand" },
   { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = sub("type: boolean", "type: string") },
     says = "keep_resources", label = "a keep_resources input that isn't boolean" },
@@ -435,42 +474,81 @@ local LOOP_CASES = {
     says = "contents: read", label = "a write token" },
   { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = sub("profile: e2e", "profile: ci") },
     says = "profile: e2e", label = "the wrong profile" },
+  { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = sub("      %- name: Attest the live deploy%-loop claim\n.-\n$", "") },
+    says = "attest", label = "a loop whose run never attests the live claim" },
   { claim = "rest-deploy-loop-on-demand", edits = { [E2E_WF] = false },
     says = "e2e.yaml", label = "no e2e workflow" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("  schedule:\n    %- cron: \"0 6 %* %* 1\"\n", "") },
+    says = "schedule", label = "a loop that never runs by itself" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("%* %* 1\"", "* * 3\"") },
+    says = "Monday", label = "another language's weekday" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("\"0 6 ", "\"0 14 ") },
+    says = "06:00", label = "a daytime run" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("%* %* 1\"", "* * *\"") },
+    says = "weekly", label = "a daily run" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("    %- cron: \"0 6 %* %* 1\"\n", "    - cron: \"0 6 * * 1\"\n    - cron: \"0 6 * * 4\"\n") },
+    says = "one", label = "two runs a week" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("concurrency:\n  group: e2e%-deploy%-loop\n  cancel%-in%-progress: false\n", "") },
+    says = "concurrency", label = "no concurrency group" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("group: e2e%-deploy%-loop", "group: ${{ github.workflow }}") },
+    says = "e2e-deploy-loop", label = "a group of its own" },
+  { claim = "rest-deploy-loop-scheduled", edits = { [E2E_WF] = sub("cancel%-in%-progress: false", "cancel-in-progress: true") },
+    says = "cancel-in-progress", label = "a group that cancels a running loop" },
   { claim = "rest-deploy-loop-suite", edits = { ["prova.toml"] = sub("prova%-p6m%-deploy%-loop@v1", "prova-p6m-deploy-loop@main") },
     says = "deploy", label = "a deploy package on a branch" },
   { claim = "rest-deploy-loop-suite", edits = { ["prova.toml"] = sub("jobs = 1", "jobs = 4") },
     says = "jobs = 1", label = "a parallel e2e profile" },
-  { claim = "rest-deploy-loop-suite", edits = { ["prova.toml"] = sub('proofs = %["proofs"%]', 'proofs = ["proofs", "e2e"]') },
-    says = "default proofs", label = "e2e in the default proofs" },
   { claim = "rest-deploy-loop-suite", edits = { ["e2e/deploy_loop_test.lua"] = suite_with(SKIPPED) },
     says = "digest_deployed", label = "a skipped step" },
   { claim = "rest-deploy-loop-suite", edits = { ["e2e/deploy_loop_test.lua"] = suite_with(SWAPPED) },
     says = "order", label = "steps out of order" },
   { claim = "rest-deploy-loop-suite", edits = { ["e2e/deploy_loop_test.lua"] = false },
     says = "e2e/", label = "no e2e suite" },
+  { claim = "rest-deploy-loop-gated", edits = { ["e2e/deploy_loop_test.lua"] = suite_with(STEPS, { switch = false }) },
+    says = "switch", label = "a loop flow no switch holds back" },
+  { claim = "rest-deploy-loop-gated", edits = { ["e2e/deploy_loop_test.lua"] = suite_with(STEPS, { switch = "e2e" }) },
+    says = "deploy-loop", label = "a loop flow behind another switch" },
+  { claim = "rest-deploy-loop-gated", edits = { ["e2e/deploy_loop_test.lua"] = suite_with(STEPS, { covers = false }) },
+    says = "covers", label = "a loop flow that covers nothing" },
+  { claim = "rest-deploy-loop-gated", edits = { ["prova.toml"] = sub('switches = %["deploy%-loop"%]\n', "") },
+    says = "switches", label = "an e2e profile that never throws the switch" },
+  { claim = "rest-deploy-loop-gated", edits = { ["prova.toml"] = sub('proofs = %["proofs", "e2e"%]', 'proofs = ["proofs"]') },
+    says = "default proofs", label = "a loop the default run can't see (attest finds no proof)" },
+  { claim = "rest-deploy-loop-gated", edits = { ["e2e/deploy_loop_test.lua"] = 'local deploy = require("deploy")\ndeploy.flow(deploy.from_env{})\n' },
+    says = "deploy.flow", label = "the one-call deploy.flow form, which can't carry the switch" },
+  { claim = "rest-deploy-loop-gated", edits = { [".github/workflows/acceptance.yaml"] = sub("prova attest %-%-gated=warn", "prova attest") },
+    says = "--gated=warn", label = "a CI attest that fails on the gated claim" },
+  { claim = "rest-deploy-loop-gated", edits = { [".github/workflows/acceptance.yaml"] = sub("      %- name: Attest every claim.-\n.-\n$", "") },
+    says = "--gated=warn", label = "a CI that never attests" },
 }
 
 prova.describe("REST contract: the deploy loop", function()
-  for _, claim in ipairs({ "rest-deploy-loop-on-demand", "rest-deploy-loop-suite" }) do
+  for _, claim in ipairs({ "rest-deploy-loop-on-demand", "rest-deploy-loop-scheduled", "rest-deploy-loop-suite",
+    "rest-deploy-loop-gated" }) do
     prova.test(claim .. ": a compliant archetype passes", { covers = DOC .. claim }, function(t)
-      no_findings(t, p6m.rest.checks[claim](archetype_repo(t, "ok-" .. claim)))
+      no_findings(t, p6m.rest.checks[claim](archetype_repo(t, "ok-" .. claim), nil, "dotnet"))
     end)
   end
 
   for i, c in ipairs(LOOP_CASES) do
     prova.test(c.claim .. " catches " .. c.label, { covers = DOC .. c.claim }, function(t)
-      caught(t, p6m.rest.checks[c.claim](archetype_repo(t, "case-" .. i, c.edits)), c.says)
+      caught(t, p6m.rest.checks[c.claim](archetype_repo(t, "case-" .. i, c.edits), nil, "dotnet"), c.says)
     end)
   end
 
-  prova.test("rest-deploy-loop-suite accepts the one-call deploy.flow form", {
-    covers = DOC .. "rest-deploy-loop-suite",
+  prova.test("rest-deploy-loop-scheduled reads each language's weekday from the table", {
+    covers = DOC .. "rest-deploy-loop-scheduled",
   }, function(t)
-    local root = archetype_repo(t, "flow", {
-      ["e2e/deploy_loop_test.lua"] = 'local deploy = require("deploy")\ndeploy.flow(deploy.from_env{})\n',
-    })
-    no_findings(t, p6m.rest.checks["rest-deploy-loop-suite"](root))
+    local root = archetype_repo(t, "python-day", { [E2E_WF] = sub("%* %* 1\"", "* * 2\"") })
+    no_findings(t, p6m.rest.checks["rest-deploy-loop-scheduled"](root, nil, "python"))
+    caught(t, p6m.rest.checks["rest-deploy-loop-scheduled"](root, nil, "dotnet"), "Monday")
+  end)
+
+  prova.test("rest-deploy-loop-scheduled accepts a day name for the weekday", {
+    covers = DOC .. "rest-deploy-loop-scheduled",
+  }, function(t)
+    local root = archetype_repo(t, "day-name", { [E2E_WF] = sub("%* %* 1\"", "* * MON\"") })
+    no_findings(t, p6m.rest.checks["rest-deploy-loop-scheduled"](root, nil, "dotnet"))
   end)
 end)
 
@@ -529,11 +607,14 @@ prova.group("REST contract: graceful shutdown", { requires = { "docker" } }, fun
   end)
 end)
 
--- ── The deploy loop's live half: a promise, by design ────────────────────────────────────────────
+-- ── The deploy loop's live half: gated, by design ───────────────────────────────────────────────
+-- In an archetype the e2e flow covers this claim behind the `deploy-loop` switch, so a hermetic run
+-- reports it GATED and the E2E Deploy Loop run attests it. Here there is no live subject at all: the
+-- same switch holds the proof back, and thrown, it fails loud rather than pretend.
 
 prova.test("rest-deploy-loop-live: a fresh render reaches a running deployment", {
   covers = DOC .. "rest-deploy-loop-live",
-  promises = "needs a live cluster; discharged only by the E2E Deploy Loop workflow, never here",
+  switch = "deploy-loop",
 }, function(t)
   p6m.rest.deploy_loop_live(t)
 end)

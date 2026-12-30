@@ -30,7 +30,7 @@ end)
 
 The four parts are also callable on their own: `p6m.rest.api`, `p6m.rest.runtime`, `p6m.rest.ci`
 and `p6m.rest.deploy_loop`. A language not yet in `p6m.rest.LANGUAGES` passes its row as
-`language = { setup = …, cut_tag = …, build = …, build_with = { … } }`; the row moves into the
+`language = { setup = …, cut_tag = …, build = …, build_with = { … }, deploy_weekday = … }`; the row moves into the
 table when that archetype adopts.
 
 An archetype that consumes this package reads these claims in its own repository by declaring
@@ -64,7 +64,7 @@ object that carries a `status` field.
 <!-- claim: rest-list -->
 `GET {collection}` answers `200` and a JSON list that holds every entity created so far. The list
 is either a bare array or an object whose `items` field is the array (both are accepted today; see
-"Open questions").
+"Decided" below).
 
 <!-- claim: rest-update -->
 `PUT {collection}/{id}` with `{"displayName": …}` answers `200` and the entity with the new
@@ -134,36 +134,65 @@ a release `tag`, and promotes with `p6m-actions/release-promote-to-environment@v
 
 ## 4. Deploy loop
 
-The deploy loop is the reusable `deploy` package, `p6m-archetypes/prova-p6m-deploy-loop`. These
-claims describe it as the python and typescript REST archetypes run it today (YP6M-4961,
-YP6M-4859): an `e2e/` suite and an `E2E Deploy Loop` workflow.
+The deploy loop is the reusable `deploy` package, `p6m-archetypes/prova-p6m-deploy-loop`: an `e2e/`
+suite and an `E2E Deploy Loop` workflow, as the python and typescript REST archetypes first ran it
+(YP6M-4961, YP6M-4859). Two decisions (2026-12-30) extend that shape: the loop runs weekly as well
+as on demand, and its live claim is gated behind a switch rather than left as an open promise.
 
 <!-- claim: rest-deploy-loop-on-demand -->
-`.github/workflows/e2e.yaml` runs on `workflow_dispatch` only, with a boolean `keep_resources`
-input, and never on `push` or `pull_request`. Its token is read-only (`contents: read`), and it
-runs the suite with `prova-rs/run-action@v1` and `profile: e2e`.
+`.github/workflows/e2e.yaml` runs on `workflow_dispatch`, with a boolean `keep_resources` input,
+and never on `push` or `pull_request`. Its token is read-only (`contents: read`). It runs the suite
+with `prova-rs/run-action@v1` and `profile: e2e`, then runs
+`prova attest p6m:docs/design/transports/rest.md#rest-deploy-loop-live`, so a run that deployed
+attests the live claim.
+
+<!-- claim: rest-deploy-loop-scheduled -->
+The same workflow also runs on a `schedule:` with exactly one cron entry: weekly, at about 06:00 UTC
+(hour `6`), on its language's night from the table below. It declares
+`concurrency: { group: e2e-deploy-loop, cancel-in-progress: false }`. A running loop is never
+cancelled, because a cancelled loop skips its teardown.
+
+| Language | Night (cron day) |
+|---|---|
+| dotnet | Monday (`1`) |
+| python | Tuesday (`2`) |
+| typescript | Wednesday (`3`) |
+| golang | Thursday (`4`) |
+| java | Friday (`5`) |
+| rust | Saturday (`6`) |
+
+There are six languages and five weekdays, so rust takes Saturday. The table is
+`p6m.rest.DEPLOY_WEEKDAYS`. GitHub scopes a concurrency group to one repository, so the shared
+group name serializes a language's own runs, scheduled and manual. The one-night-per-language
+schedule is what keeps scheduled loops in different repositories apart. Two manual dispatches in
+different repositories can still overlap.
 
 <!-- claim: rest-deploy-loop-suite -->
 `prova.toml` declares the `deploy` package at `p6m-archetypes/prova-p6m-deploy-loop@v1` and an
-`e2e` profile with `proofs = ["e2e"]` and `jobs = 1`; the default proofs leave `e2e/` out. The
-`e2e/` suite requires `deploy` and registers every deploy-loop step, in the loop's order:
-`preflight`, `render`, `push`, `build`, `release`, `platform`, `argo_appears`, `argo_healthy`,
-`deployment_healthy`, `digest_deployed`, `pods_stable`.
+`e2e` profile with `proofs = ["e2e"]` and `jobs = 1`. The `e2e/` suite requires `deploy` and
+registers every deploy-loop step, in the loop's order: `preflight`, `render`, `push`, `build`,
+`release`, `platform`, `argo_appears`, `argo_healthy`, `deployment_healthy`, `digest_deployed`,
+`pods_stable`.
+
+<!-- claim: rest-deploy-loop-gated -->
+The live claim is gated, not promised. The e2e flow declares `switch = "deploy-loop"` and
+`covers = "p6m:docs/design/transports/rest.md#rest-deploy-loop-live"`. `[run] proofs` includes
+`e2e`, so every run sees the flow and holds it back, and `prova attest` reports the claim GATED
+rather than missing. Only the `e2e` profile throws the switch (`switches = ["deploy-loop"]`). CI
+runs `prova attest --gated=warn`, so the gate shows in every run and the build stays green. The flow
+uses its own `prova.flow` with `deploy.step`, because the one-call `deploy.flow` can't carry the
+switch or the covers.
 
 <!-- claim: rest-deploy-loop-live -->
-Run on demand, the loop takes a fresh render to a running deployment: the Build workflow publishes
-an image, the `.platform` manifest receives its digest, ArgoCD syncs it Healthy, and the deployed
-pods run that digest and stay Running. This needs a live cluster, so no hermetic suite can prove
-it; the proof is a promise the e2e workflow discharges.
+Run on demand or on its night, the loop takes a fresh render to a running deployment: the Build
+workflow publishes an image, the `.platform` manifest receives its digest, ArgoCD syncs it Healthy,
+and the deployed pods run that digest and stay Running. This needs a live cluster. Its proof is the
+archetype's e2e flow, behind the `deploy-loop` switch, and the E2E Deploy Loop run attests it. Every
+other run reports it GATED. This package has no live subject, so its own proof sits behind the same
+switch and fails if thrown.
 
-<!-- backlog: rest-deploy-loop-scheduled recorded=2026-12-30 -->
-The repository standard (§2c, decision 3) says the loop runs "on a schedule and on demand". The
-loop as it exists runs on demand only: no workflow has a `schedule:` trigger. Captured here, not
-owed, until the schedule is decided.
+## Decided
 
-## Open questions
-
-- **Scheduled runs.** See `rest-deploy-loop-scheduled` above: whether the loop gains a `schedule:`
-  trigger, and how often, given that every run shares one ArgoCD and one `.platform` repository.
-- **One list shape.** `rest-list` accepts a bare array or `{ "items": [...] }` because the S2 driver
-  always has. Consistency (decision 5) argues for one.
+- **List shape** (surveyed 2026-12-30). All six REST archetypes (dotnet, python, typescript, golang,
+  java, rust) answer the list endpoint with a bare JSON array, so requiring the bare array changes no
+  render. `rest-list` still accepts `{ "items": [...] }` until that is made the rule.

@@ -606,7 +606,7 @@ A repository adopts the bar with one call, `p6m.standards.repository(g, { kind =
 | R1 | `prova-floats` | all | The suite runs on `prova-rs/run-action@v1` with no `version:`. The engine version lives in run-action, which tracks every Prova release (decision 1). |
 | R2 | `prova-floor` | all | `[requires] prova = ">= 0.30"` or later. |
 | R3 | `claims-declared` | all | The manifest declares `[[specs.source]]` (claims in `docs/design`), holding at least one `<!-- claim: id -->` anchor. |
-| R4 | `claims-held-in-ci` | all | CI runs `prova attest` (every claim proven) and `prova specs backfill` (every proof backed by a claim). |
+| R4 | `claims-held-in-ci` | all | CI runs `prova attest` (every claim proven) and `prova specs backfill` (every proof backed by a claim). A repo with a claim gated behind a switch, such as the REST contract's live deploy loop, runs `prova attest --gated=warn`: the claim reports GATED in every run, the build stays green, and the run that throws the switch attests it. |
 | R5 | `one-release-path` | all | Releases go through `p6m-actions/repository-release@v1`, not `archetect-actions/repository-release` (decision 4; immutable tags are YP6M-5182's). |
 | R6 | `checkout-major` | all | `actions/checkout` is on the fleet's one major, `p6m.repo.CHECKOUT` (`@v5` today). A new major is a deliberate, fleet-wide bump of that one value, not drift. |
 | R7 | `no-dev-trigger` | all | No workflow triggers on `dev`. The branch is retired (YP6M-4859). |
@@ -621,7 +621,9 @@ Not mechanical, and held by review and the per-transport contracts (YP6M-5208 to
 instead:
 - **Deploy loop (decision 3).** Every transport's archetype in every language runs
   `prova-p6m-deploy-loop` on a schedule and on demand. It deploys to a real cluster, so it isn't a
-  per-PR check.
+  per-PR check. The REST contract (`docs/design/transports/rest.md`, YP6M-5208) holds its shape:
+  weekly on one night per language, one shared concurrency group, and the live claim gated behind
+  the `deploy-loop` switch.
 - **Consistency (decision 5).** Action names, inputs and majors line up across languages where
   practical. Where they differ, the difference is written down with its reason.
 - **Unused actions (decision 6).** YP6M-5213 settles each action the rendered CI doesn't call.

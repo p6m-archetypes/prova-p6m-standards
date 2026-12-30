@@ -279,6 +279,7 @@ function p6m.pin_reminder(opts) end
 ---@field cut_tag string    # the cut-tag action
 ---@field build string      # the build action
 ---@field build_with table<string, any>? # build inputs the contract requires (tests on)
+---@field deploy_weekday integer? # the deploy loop's weekly night, cron day (1 = Monday)
 
 p6m.rest = {}
 ---@type table<string, p6m.RestLanguage>
@@ -287,6 +288,17 @@ p6m.rest.LANGUAGES = {}
 p6m.rest.DEPLOY_STEPS = {}
 ---@type string
 p6m.rest.DEPLOY_PACKAGE = ""
+--- The deploy loop's night per language, as a cron day (1 = Monday … 6 = Saturday).
+---@type table<string, integer>
+p6m.rest.DEPLOY_WEEKDAYS = {}
+---@type integer
+p6m.rest.DEPLOY_HOUR = 6
+---@type string
+p6m.rest.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
+---@type string
+p6m.rest.DEPLOY_SWITCH = "deploy-loop"
+---@type string
+p6m.rest.LIVE_CLAIM = ""
 --- Live probes by claim id: `(sut) -> findings`.
 ---@type table<string, fun(sut: table): string[]>
 p6m.rest.probes = {}
@@ -305,7 +317,7 @@ function p6m.rest.language(language) end
 ---@return string[] findings
 function p6m.rest.graceful_stop(t, sut) end
 
---- The deploy loop's live half: always raises (its proof is a promise).
+--- The deploy loop's live half in this package: always raises (its proof is switch-gated).
 function p6m.rest.deploy_loop_live(t) end
 
 --- §1 API probes against a booted REST sut (persistence selected).
@@ -315,9 +327,10 @@ function p6m.rest.runtime(g, sut_fixture, project_fixture, spec) end
 --- §3 the rendered CI's shape.
 ---@param language string|p6m.RestLanguage
 function p6m.rest.ci(g, project_fixture, spec, language) end
---- §4 the deploy loop, on the archetype repository.
+--- §4 the deploy loop, on the archetype repository: on demand, scheduled, the suite, the gate.
 ---@param root string?
-function p6m.rest.deploy_loop(g, root) end
+---@param language string|p6m.RestLanguage
+function p6m.rest.deploy_loop(g, root, language) end
 --- The whole REST contract in one call.
 ---@param o { language: string|p6m.RestLanguage, spec: table, sut: any, project: any, root: string? }
 function p6m.rest.contract(g, o) end

@@ -2705,6 +2705,7 @@ p6m.rest.LANGUAGES = {
     cut_tag = "p6m-actions/dotnet-cut-tag@v1",
     build = "p6m-actions/dotnet-build@v1",
     build_with = { ["run-tests"] = true },
+    deploy_weekday = 1,
   },
 }
 
@@ -2712,6 +2713,26 @@ p6m.rest.LANGUAGES = {
 p6m.rest.DEPLOY_STEPS = { "preflight", "render", "push", "build", "release", "platform",
   "argo_appears", "argo_healthy", "deployment_healthy", "digest_deployed", "pods_stable" }
 p6m.rest.DEPLOY_PACKAGE = "p6m-archetypes/prova-p6m-deploy-loop@v1"
+
+--- The deploy loop runs weekly, one language per night, so scheduled loops never meet on the shared
+--- ArgoCD and .platform repository (decided 2026-12-30). Cron day-of-week: 1 = Monday. Six
+--- languages and five weekdays, so rust takes Saturday.
+p6m.rest.DEPLOY_WEEKDAYS = { dotnet = 1, python = 2, typescript = 3, golang = 4, java = 5, rust = 6 }
+p6m.rest.DEPLOY_HOUR = 6
+p6m.rest.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
+--- The switch that holds the live loop back from every run but the E2E Deploy Loop's own.
+p6m.rest.DEPLOY_SWITCH = "deploy-loop"
+p6m.rest.LIVE_CLAIM = "p6m:docs/design/transports/rest.md#rest-deploy-loop-live"
+local WEEKDAY_NAMES = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" }
+local CRON_DAYS = { mon = 1, tue = 2, wed = 3, thu = 4, fri = 5, sat = 6, sun = 7, ["0"] = 7, ["7"] = 7 }
+
+local function deploy_weekday(language)
+  if type(language) == "table" then
+    return assert(language.deploy_weekday, "p6m.rest: this LANGUAGES row has no deploy_weekday")
+  end
+  return assert(p6m.rest.DEPLOY_WEEKDAYS[language],
+    "p6m.rest: no deploy weekday for " .. tostring(language) .. "; add it to p6m.rest.DEPLOY_WEEKDAYS")
+end
 
 --- A language's row: a key of `p6m.rest.LANGUAGES`, or a row table passed through.
 function p6m.rest.language(language)
@@ -2950,8 +2971,9 @@ function p6m.rest.graceful_stop(t, sut)
   return findings
 end
 
---- rest-deploy-loop-live: the live half cannot run in a hermetic suite. It fails loud on purpose,
---- so the promise that covers it stays open until the E2E Deploy Loop workflow discharges it.
+--- rest-deploy-loop-live has no hermetic subject. In an archetype the e2e flow covers it behind the
+--- `deploy-loop` switch; in this package the covering proof sits behind the same switch and, if
+--- someone throws it here, fails loud rather than pretend.
 function p6m.rest.deploy_loop_live(t)
   error("the deploy loop needs a live cluster: it runs only in the E2E Deploy Loop workflow"
     .. " (prova -p e2e), never in a hermetic suite")
@@ -3225,6 +3247,58 @@ p6m.rest.checks["rest-deploy-loop-on-demand"] = function(root)
   elseif not (run["with"] and run["with"].profile == "e2e") then
     findings[#findings + 1] = "e2e.yaml's run-action step must use profile: e2e"
   end
+  local attests = false
+  for _, job in pairs(wf.jobs or {}) do
+    for _, step in ipairs(job.steps or {}) do
+      local cmd = tostring(step.run or "")
+      if cmd:find("prova attest", 1, true) and cmd:find("rest-deploy-loop-live", 1, true) then attests = true end
+    end
+  end
+  if not attests then
+    findings[#findings + 1] = "e2e.yaml never runs `prova attest " .. p6m.rest.LIVE_CLAIM .. "` after the loop"
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-deploy-loop-scheduled"] = function(root, _, language)
+  local day = deploy_weekday(language)
+  local wf = read_yaml(root .. "/.github/workflows/e2e.yaml")
+  if not wf then return { "no .github/workflows/e2e.yaml (the E2E Deploy Loop workflow)" } end
+  local findings = {}
+  local on = triggers(wf)
+  local crons = {}
+  for _, entry in ipairs(type(on.schedule) == "table" and on.schedule or {}) do
+    if type(entry) == "table" and entry.cron then crons[#crons + 1] = tostring(entry.cron) end
+  end
+  if #crons ~= 1 then
+    findings[#findings + 1] = "e2e.yaml must carry exactly one schedule cron, not " .. #crons
+  else
+    local minute, hour, dom, month, dow = crons[1]:match("^%s*(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s*$")
+    if tonumber(hour) ~= p6m.rest.DEPLOY_HOUR or not tonumber(minute) then
+      findings[#findings + 1] = "the loop runs at " .. tostring(hour) .. ":" .. tostring(minute)
+        .. " UTC, not about 06:00 UTC"
+    end
+    if dom ~= "*" or month ~= "*" or not dow or not CRON_DAYS[dow:lower()] and not tonumber(dow) then
+      findings[#findings + 1] = "the loop must run weekly on one day (cron `" .. crons[1] .. "`)"
+    else
+      local got = CRON_DAYS[dow:lower()] or tonumber(dow)
+      if got ~= day then
+        findings[#findings + 1] = "the loop runs on day " .. dow .. "; this language's night is "
+          .. WEEKDAY_NAMES[day] .. " (cron day " .. day .. ")"
+      end
+    end
+  end
+  local c = wf.concurrency
+  local group = type(c) == "table" and c.group or c
+  if group == nil then
+    findings[#findings + 1] = "e2e.yaml has no concurrency group"
+  elseif group ~= p6m.rest.DEPLOY_CONCURRENCY then
+    findings[#findings + 1] = "e2e.yaml's concurrency group is " .. tostring(group) .. ", not "
+      .. p6m.rest.DEPLOY_CONCURRENCY
+  end
+  if type(c) == "table" and c["cancel-in-progress"] == true then
+    findings[#findings + 1] = "cancel-in-progress must stay false: a cancelled loop skips its teardown"
+  end
   return findings
 end
 
@@ -3243,11 +3317,6 @@ p6m.rest.checks["rest-deploy-loop-suite"] = function(root)
     findings[#findings + 1] = "prova.toml has no e2e profile with proofs = [\"e2e\"]"
   end
   if not e2e or e2e.jobs ~= 1 then findings[#findings + 1] = "the e2e profile must run jobs = 1" end
-  for _, p in ipairs((m.run and m.run.proofs) or {}) do
-    if p == "e2e" or p:match("^e2e/") then
-      findings[#findings + 1] = "the default proofs include e2e/; the loop must stay out of them"
-    end
-  end
   local files = fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}
   if #files == 0 then
     findings[#findings + 1] = "no e2e/ suite"
@@ -3279,6 +3348,76 @@ p6m.rest.checks["rest-deploy-loop-suite"] = function(root)
   end
   if #findings == 0 and table.concat(best, ",") ~= table.concat(p6m.rest.DEPLOY_STEPS, ",") then
     findings[#findings + 1] = "the e2e suite registers the steps out of order: " .. table.concat(best, ", ")
+  end
+  return findings
+end
+
+--- rest-deploy-loop-gated: the live claim's proof is the e2e flow, held back by the `deploy-loop`
+--- switch. The default run can see it (so `prova attest` reports it GATED, not missing), only the
+--- e2e profile throws the switch, and CI attests with `--gated=warn` so the gate stays visible
+--- without failing the build.
+p6m.rest.checks["rest-deploy-loop-gated"] = function(root)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml" } end
+  local m = toml.decode(fs.read(path))
+  local findings = {}
+  local default_sees_e2e = false
+  for _, p in ipairs((m.run and m.run.proofs) or {}) do
+    if p == "e2e" then default_sees_e2e = true end
+  end
+  if not default_sees_e2e then
+    findings[#findings + 1] = "the default proofs leave e2e/ out, so attest finds no proof for the live"
+      .. " claim; add \"e2e\" to [run] proofs (the switch keeps the loop from running)"
+  end
+  local e2e = m.profiles and m.profiles.e2e
+  local thrown = false
+  for _, sw in ipairs((e2e and e2e.switches) or {}) do
+    if sw == p6m.rest.DEPLOY_SWITCH then thrown = true end
+  end
+  if not thrown then
+    findings[#findings + 1] = "the e2e profile doesn't throw the switch: switches = [\"" .. p6m.rest.DEPLOY_SWITCH .. "\"]"
+  end
+  local flow_src
+  for _, f in ipairs(fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}) do
+    local src = fs.read(f)
+    if src:find('require%(%s*"deploy"%s*%)') then flow_src = src end
+  end
+  if not flow_src then
+    findings[#findings + 1] = "no e2e/ suite requires the deploy package"
+    return findings
+  end
+  if flow_src:find("deploy%.flow%(") then
+    findings[#findings + 1] = "the e2e suite uses deploy.flow, which can't carry the switch or covers;"
+      .. " register the steps on your own prova.flow"
+    return findings
+  end
+  local opts = flow_src:match("prova%.flow%(%s*[^,]+,%s*(%b{})")
+  if not opts then
+    findings[#findings + 1] = "the e2e suite registers no prova.flow with options"
+    return findings
+  end
+  local sw = opts:match('switch%s*=%s*"([^"]*)"')
+  if not sw then
+    findings[#findings + 1] = "the deploy-loop flow has no switch, so every run would start it"
+  elseif sw ~= p6m.rest.DEPLOY_SWITCH then
+    findings[#findings + 1] = "the deploy-loop flow sits behind switch " .. sw .. ", not " .. p6m.rest.DEPLOY_SWITCH
+  end
+  local covers = opts:match('covers%s*=%s*"([^"]*)"')
+  if covers ~= p6m.rest.LIVE_CLAIM then
+    findings[#findings + 1] = "the deploy-loop flow covers " .. tostring(covers) .. ", not " .. p6m.rest.LIVE_CLAIM
+  end
+  local gated_warn = false
+  for _, wf in ipairs(p6m.repo.workflows(root)) do
+    for _, job in pairs(wf.doc.jobs or {}) do
+      for _, step in ipairs(job.steps or {}) do
+        local cmd = tostring(step.run or "")
+        if cmd:find("prova attest", 1, true) and cmd:find("--gated=warn", 1, true) then gated_warn = true end
+      end
+    end
+  end
+  if not gated_warn then
+    findings[#findings + 1] = "no CI step runs `prova attest --gated=warn`, so the gated live claim is"
+      .. " either unchecked or fails the build"
   end
   return findings
 end
@@ -3337,17 +3476,18 @@ function p6m.rest.ci(g, project_fixture, spec, language)
   end
 end
 
---- §4, the deploy loop, on the archetype repository at `root`.
-function p6m.rest.deploy_loop(g, root)
+--- §4, the deploy loop, on the archetype repository at `root`. The live claim itself is covered by
+--- the archetype's own e2e flow (behind the `deploy-loop` switch), not here.
+function p6m.rest.deploy_loop(g, root, language)
   root = root or "."
-  rest_test(g, "deploy loop: runs on demand, read-only, on the e2e profile", "rest-deploy-loop-on-demand",
-    function() return p6m.rest.checks["rest-deploy-loop-on-demand"](root) end)
-  rest_test(g, "deploy loop: the e2e suite registers every step in order", "rest-deploy-loop-suite",
-    function() return p6m.rest.checks["rest-deploy-loop-suite"](root) end)
-  g:test("deploy loop: a fresh render reaches a running deployment", {
-    covers = REST_DOC .. "rest-deploy-loop-live",
-    promises = "needs a live cluster; discharged only by the E2E Deploy Loop workflow, never here",
-  }, function(t) p6m.rest.deploy_loop_live(t) end)
+  for _, c in ipairs({
+    { "rest-deploy-loop-on-demand", "deploy loop: runs on demand, read-only, on the e2e profile, then attests" },
+    { "rest-deploy-loop-scheduled", "deploy loop: runs weekly on this language's night, in the shared group" },
+    { "rest-deploy-loop-suite", "deploy loop: the e2e suite registers every step in order" },
+    { "rest-deploy-loop-gated", "deploy loop: the live flow is gated by its switch and attested with --gated=warn" },
+  }) do
+    rest_test(g, c[2], c[1], function() return p6m.rest.checks[c[1]](root, nil, language) end)
+  end
 end
 
 --- The whole REST contract in one call.
@@ -3358,7 +3498,7 @@ function p6m.rest.contract(g, o)
   p6m.rest.api(g, o.sut)
   p6m.rest.runtime(g, o.sut, o.project, o.spec)
   p6m.rest.ci(g, o.project, o.spec, lang)
-  p6m.rest.deploy_loop(g, o.root or ".")
+  p6m.rest.deploy_loop(g, o.root or ".", lang)
 end
 
 return p6m
