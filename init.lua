@@ -351,6 +351,11 @@ function p6m.sut(ctx, spec)
     service_url = app.url,
     management_url = management_url,
     plain_logs = plain_logs,
+    -- What a second boot of the same service needs (the REST contract's SIGTERM proof): the
+    -- built image, the env it booted with, and the topology network its DB answers on.
+    image = image,
+    env = env,
+    network = ctx.network and ctx.network.name or nil,
   }
 end
 
@@ -2676,6 +2681,684 @@ end
 function p6m.standards.archetype(g, s, opts)
   p6m.standards.prompt_surface(g, s, opts)
   p6m.empty.standards.hygiene(g, opts)
+end
+
+-- ── The REST transport contract (YP6M-5208) ─────────────────────────────────────────────────────
+--
+-- One group every REST service archetype runs, whatever its language: API probes against the
+-- booted service, the runtime contract, the rendered CI's shape, and the deploy loop. The claims
+-- are docs/design/transports/rest.md. Each rule is a function answering a list of findings
+-- (strings naming what is wrong), so this package's own suite can drive it against fakes and an
+-- archetype's suite against its real render. The facts that differ by language live in
+-- `p6m.rest.LANGUAGES` and nowhere else.
+
+p6m.rest = {}
+
+local REST_DOC = "docs/design/transports/rest.md#"
+
+--- Per-language facts the group needs: the p6m-actions that set the toolchain up, cut the version
+--- and build, and the build inputs that turn tests on. A language joins this table when its REST
+--- archetype adopts the contract; until then it can pass its own row as `language = { ... }`.
+p6m.rest.LANGUAGES = {
+  dotnet = {
+    setup = "p6m-actions/dotnet-setup@v1",
+    cut_tag = "p6m-actions/dotnet-cut-tag@v1",
+    build = "p6m-actions/dotnet-build@v1",
+    build_with = { ["run-tests"] = true },
+  },
+}
+
+--- The deploy loop's steps, in the order `prova-p6m-deploy-loop` runs them (its `deploy.order`).
+p6m.rest.DEPLOY_STEPS = { "preflight", "render", "push", "build", "release", "platform",
+  "argo_appears", "argo_healthy", "deployment_healthy", "digest_deployed", "pods_stable" }
+p6m.rest.DEPLOY_PACKAGE = "p6m-archetypes/prova-p6m-deploy-loop@v1"
+
+--- A language's row: a key of `p6m.rest.LANGUAGES`, or a row table passed through.
+function p6m.rest.language(language)
+  if type(language) == "table" then return language end
+  return assert(p6m.rest.LANGUAGES[language],
+    "p6m.rest: no LANGUAGES row for " .. tostring(language)
+      .. "; add one, or pass language = { setup, cut_tag, build, build_with }")
+end
+
+-- ── API probes (live, against a booted service) ─────────────────────────────────────────────────
+
+local function rest_json(res)
+  local ok, v = pcall(function() return res:json() end)
+  return ok and v or nil
+end
+
+local function random_uuid()
+  local hex = "0123456789abcdef"
+  local function h(n)
+    local out = {}
+    for i = 1, n do
+      local k = math.random(1, 16)
+      out[i] = hex:sub(k, k)
+    end
+    return table.concat(out)
+  end
+  return h(8) .. "-" .. h(4) .. "-4" .. h(3) .. "-8" .. h(3) .. "-" .. h(12)
+end
+
+local function list_items(body)
+  if type(body) ~= "table" then return nil end
+  if type(body.items) == "table" then return body.items end
+  if body[1] ~= nil or next(body) == nil then return body end
+  return nil
+end
+
+-- Create one entity; answers (entity, findings-so-far).
+local function rest_create(sut, name, findings)
+  local base = p6m.api.rest_surface(sut.id).base
+  local res = sut.api:post(base, { json = { displayName = name } })
+  local body = rest_json(res)
+  if res.status ~= 201 then
+    findings[#findings + 1] = "POST " .. base .. " answered " .. res.status .. ", not 201"
+  end
+  if type(body) ~= "table" then
+    findings[#findings + 1] = "POST " .. base .. " answered no JSON object"
+    return nil
+  end
+  if body.id == nil or tostring(body.id) == "" then
+    findings[#findings + 1] = "POST " .. base .. " answered no `id`"
+  end
+  if body.displayName ~= name then
+    findings[#findings + 1] = "POST " .. base .. " echoed displayName " .. tostring(body.displayName)
+      .. ", not " .. name
+  end
+  return body
+end
+
+p6m.rest.probes = {}
+
+p6m.rest.probes["rest-health"] = function(sut)
+  local findings = {}
+  for _, path in ipairs({ "/health/readiness", "/health/liveness" }) do
+    local res = sut.management:get(path)
+    local body = rest_json(res)
+    if res.status ~= 200 then
+      findings[#findings + 1] = path .. " on the management port answered " .. res.status .. ", not 200"
+    end
+    if type(body) ~= "table" or body.status == nil then
+      findings[#findings + 1] = path .. " answered no JSON object with a `status` field"
+    end
+  end
+  return findings
+end
+
+p6m.rest.probes["rest-create"] = function(sut)
+  local findings = {}
+  rest_create(sut, "widget", findings)
+  return findings
+end
+
+p6m.rest.probes["rest-read"] = function(sut)
+  local findings = {}
+  local e = rest_create(sut, "readable", findings)
+  if not (e and e.id) then return findings end
+  local path = p6m.api.rest_surface(sut.id).base .. "/" .. tostring(e.id)
+  local res = sut.api:get(path)
+  local body = rest_json(res)
+  if res.status ~= 200 then findings[#findings + 1] = "GET " .. path .. " answered " .. res.status .. ", not 200" end
+  if type(body) ~= "table" or tostring(body.id) ~= tostring(e.id) or body.displayName ~= "readable" then
+    findings[#findings + 1] = "GET " .. path .. " answered a different entity (id or displayName)"
+  end
+  return findings
+end
+
+p6m.rest.probes["rest-list"] = function(sut)
+  local findings = {}
+  local a = rest_create(sut, "listed-a", findings)
+  local b = rest_create(sut, "listed-b", findings)
+  if not (a and a.id and b and b.id) then return findings end
+  local base = p6m.api.rest_surface(sut.id).base
+  local res = sut.api:get(base)
+  if res.status ~= 200 then findings[#findings + 1] = "GET " .. base .. " answered " .. res.status .. ", not 200" end
+  local items = list_items(rest_json(res))
+  if not items then
+    findings[#findings + 1] = "GET " .. base .. " answered no list (a bare array or { items = [...] })"
+    return findings
+  end
+  for _, want in ipairs({ a, b }) do
+    local found = false
+    for _, it in ipairs(items) do
+      if type(it) == "table" and tostring(it.id) == tostring(want.id) then found = true end
+    end
+    if not found then
+      findings[#findings + 1] = "GET " .. base .. " list is missing created entity " .. tostring(want.id)
+    end
+  end
+  return findings
+end
+
+p6m.rest.probes["rest-update"] = function(sut)
+  local findings = {}
+  local e = rest_create(sut, "before", findings)
+  if not (e and e.id) then return findings end
+  local path = p6m.api.rest_surface(sut.id).base .. "/" .. tostring(e.id)
+  local res = sut.api:put(path, { json = { displayName = "after" } })
+  local body = rest_json(res)
+  if res.status ~= 200 then findings[#findings + 1] = "PUT " .. path .. " answered " .. res.status .. ", not 200" end
+  if type(body) ~= "table" or body.displayName ~= "after" then
+    findings[#findings + 1] = "PUT " .. path .. " didn't answer the entity with the new displayName"
+  end
+  local later = rest_json(sut.api:get(path))
+  if type(later) ~= "table" or later.displayName ~= "after" then
+    findings[#findings + 1] = "a later GET " .. path .. " doesn't show the update"
+  end
+  return findings
+end
+
+p6m.rest.probes["rest-delete"] = function(sut)
+  local findings = {}
+  local e = rest_create(sut, "doomed", findings)
+  if not (e and e.id) then return findings end
+  local path = p6m.api.rest_surface(sut.id).base .. "/" .. tostring(e.id)
+  local res = sut.api:delete(path)
+  if res.status ~= 204 then findings[#findings + 1] = "DELETE " .. path .. " answered " .. res.status .. ", not 204" end
+  if res.body ~= nil and tostring(res.body) ~= "" then
+    findings[#findings + 1] = "DELETE " .. path .. " answered a body; 204 carries none"
+  end
+  local later = sut.api:get(path)
+  if later.status ~= 404 then
+    findings[#findings + 1] = "a later GET " .. path .. " answered " .. later.status .. ", not 404"
+  end
+  return findings
+end
+
+p6m.rest.probes["rest-not-found"] = function(sut)
+  local findings = {}
+  local path = p6m.api.rest_surface(sut.id).base .. "/" .. random_uuid()
+  local answers = {
+    GET = sut.api:get(path),
+    PUT = sut.api:put(path, { json = { displayName = "nobody" } }),
+    DELETE = sut.api:delete(path),
+  }
+  for _, method in ipairs({ "GET", "PUT", "DELETE" }) do
+    if answers[method].status ~= 404 then
+      findings[#findings + 1] = method .. " of an unknown id answered " .. answers[method].status .. ", not 404"
+    end
+  end
+  return findings
+end
+
+p6m.rest.probes["rest-ports-from-env"] = function(sut)
+  local findings = {}
+  local base = p6m.api.rest_surface(sut.id).base
+  local ok, res = pcall(function() return sut.api:get(base) end)
+  if not ok or res.status ~= 200 then
+    findings[#findings + 1] = "nothing answered GET " .. base .. " on SERVER_PORT ("
+      .. (ok and ("status " .. res.status) or tostring(res)) .. ")"
+  end
+  local mok, mres = pcall(function() return sut.management:get("/health/readiness") end)
+  if not mok or mres.status ~= 200 then
+    findings[#findings + 1] = "nothing answered readiness on MANAGEMENT_PORT"
+  end
+  return findings
+end
+
+--- rest-graceful-shutdown: boot a second container from the sut's image with the sut's env (on its
+--- network, so a DB-backed service can start), wait for readiness, SIGTERM it with
+--- `docker stop -t 10`, and read the exit code. `docker stop` kills at the deadline, so a process
+--- that ignores the signal exits 137.
+---@param t any test context (owns the container's removal)
+---@param sut { image: string, env: table<string,string>, network: string? }
+function p6m.rest.graceful_stop(t, sut)
+  local findings = {}
+  -- Unique across concurrent runs sharing one docker daemon: the project, the clock and a random
+  -- part. Only this container is ever removed, and only after this call started it.
+  local name = "p6m-rest-sigterm-" .. ((sut.id and sut.id.project_name) or "service") .. "-"
+    .. tostring(os.time()) .. "-" .. tostring(math.random(1, 1e9))
+  local argv = { "docker", "run", "-d", "--name", name,
+    "-p", "127.0.0.1::" .. tostring(p6m.MANAGEMENT_PORT) }
+  if sut.network then
+    argv[#argv + 1] = "--network"
+    argv[#argv + 1] = sut.network
+  end
+  local keys = {}
+  for k in pairs(sut.env or {}) do keys[#keys + 1] = k end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    argv[#argv + 1] = "-e"
+    argv[#argv + 1] = k .. "=" .. tostring(sut.env[k])
+  end
+  argv[#argv + 1] = sut.image
+  local started = shell.run(argv, { timeout = "60s" })
+  if started.code ~= 0 then
+    return { "could not start the image: " .. tostring(started.stderr) }
+  end
+  t:defer(function() pcall(shell.run, { "docker", "rm", "-f", name }, { timeout = "30s" }) end)
+
+  local port = shell.run({ "docker", "port", name, tostring(p6m.MANAGEMENT_PORT) .. "/tcp" }, { timeout = "30s" })
+  local host_port = tostring(port.stdout or ""):match(":(%d+)")
+  if not host_port then return { "the management port wasn't published: " .. tostring(port.stdout) } end
+  local ready = pcall(http.wait_for, "http://127.0.0.1:" .. host_port .. "/health/readiness",
+    { timeout = "120s" })
+  if not ready then return { "the second boot never answered readiness" } end
+
+  local stopped = shell.run({ "docker", "stop", "-t", "10", name }, { timeout = "60s" })
+  if stopped.code ~= 0 then return { "docker stop failed: " .. tostring(stopped.stderr) } end
+  local inspected = shell.run({ "docker", "inspect", name }, { timeout = "30s" })
+  local state = inspected.code == 0 and json.decode(inspected.stdout)
+  local code = state and state[1] and state[1].State and state[1].State.ExitCode
+  if code == 137 then
+    findings[#findings + 1] = "the service ignored SIGTERM: docker killed it after 10s (exit 137)"
+  elseif code ~= 0 then
+    findings[#findings + 1] = "on SIGTERM the service exited " .. tostring(code) .. ", not 0"
+  end
+  return findings
+end
+
+--- rest-deploy-loop-live: the live half cannot run in a hermetic suite. It fails loud on purpose,
+--- so the promise that covers it stays open until the E2E Deploy Loop workflow discharges it.
+function p6m.rest.deploy_loop_live(t)
+  error("the deploy loop needs a live cluster: it runs only in the E2E Deploy Loop workflow"
+    .. " (prova -p e2e), never in a hermetic suite")
+end
+
+-- ── Hermetic checks (rendered project, archetype repository) ─────────────────────────────────────
+
+local function read_yaml(path)
+  if not fs.exists(path) then return nil end
+  return yaml.decode(fs.read(path))
+end
+
+local function triggers(doc)
+  local on = doc[true] or doc["on"]
+  if type(on) == "string" then return { [on] = {} } end
+  if type(on) == "table" and on[1] ~= nil then
+    local out = {}
+    for _, e in ipairs(on) do out[e] = {} end
+    return out
+  end
+  return on or {}
+end
+
+local function needs_of(job)
+  local n = job and job.needs
+  if type(n) == "string" then return { [n] = true } end
+  local out = {}
+  for _, x in ipairs(n or {}) do out[x] = true end
+  return out
+end
+
+local function step_uses(job, pred)
+  for i, step in ipairs((job and job.steps) or {}) do
+    if step.uses and pred(step.uses) then return step, i end
+  end
+end
+
+local function exact(ref) return function(u) return u == ref end end
+local function prefix(p) return function(u) return u:sub(1, #p) == p end end
+
+local MAIN_ONLY = "github.ref_name == 'main'"
+
+p6m.rest.checks = {}
+
+p6m.rest.checks["rest-manifest-env"] = function(root, spec)
+  local findings = {}
+  local app = read_yaml(root .. "/.platform/kubernetes/base/application.yaml")
+  if not app then return { "no .platform/kubernetes/base/application.yaml" } end
+  local config = (app.spec and app.spec.config) or {}
+  local want = {
+    SERVER_PORT = tostring(spec.service_port),
+    MANAGEMENT_PORT = tostring(spec.management_port),
+    LOGGING_STRUCTURED = "true",
+  }
+  for _, k in ipairs({ "SERVER_PORT", "MANAGEMENT_PORT", "LOGGING_STRUCTURED" }) do
+    if tostring(config[k]) ~= want[k] then
+      findings[#findings + 1] = "the PlatformApplication sets " .. k .. " to " .. tostring(config[k])
+        .. ", not " .. want[k]
+    end
+  end
+  local published = {}
+  for _, p in ipairs((app.spec and app.spec.deployment and app.spec.deployment.ports) or {}) do
+    published[tonumber(p.port) or -1] = true
+  end
+  local exposed = {}
+  local dockerfile = root .. "/.platform/docker/prd/Dockerfile"
+  for line in (fs.exists(dockerfile) and fs.read(dockerfile) or ""):gmatch("[^\n]+") do
+    local rest = line:match("^%s*EXPOSE%s+(.+)$")
+    for p in (rest or ""):gmatch("(%d+)") do exposed[tonumber(p)] = true end
+  end
+  for _, port in ipairs({ spec.service_port, spec.management_port }) do
+    if not published[port] then
+      findings[#findings + 1] = "the PlatformApplication publishes no port " .. port
+    end
+    if not exposed[port] then
+      findings[#findings + 1] = "the production Dockerfile doesn't EXPOSE " .. port
+    end
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-readiness-probe"] = function(root, spec)
+  local app = read_yaml(root .. "/.platform/kubernetes/base/application.yaml")
+  if not app then return { "no .platform/kubernetes/base/application.yaml" } end
+  local probe = app.spec and app.spec.deployment and app.spec.deployment.readinessProbe
+  if not probe then return { "the PlatformApplication has no readinessProbe" } end
+  local findings = {}
+  if tonumber(probe.port) ~= spec.management_port then
+    findings[#findings + 1] = "the readinessProbe targets port " .. tostring(probe.port)
+      .. ", not the management port " .. spec.management_port
+  end
+  if probe.path ~= "/health/readiness" then
+    findings[#findings + 1] = "the readinessProbe path is " .. tostring(probe.path) .. ", not /health/readiness"
+  end
+  return findings
+end
+
+local function build_workflow(root)
+  return read_yaml(root .. "/.github/workflows/build.yaml")
+end
+
+p6m.rest.checks["rest-ci-build"] = function(root, _, lang)
+  lang = p6m.rest.language(lang)
+  local wf = build_workflow(root)
+  if not wf then return { "no .github/workflows/build.yaml" } end
+  local job = wf.jobs and wf.jobs.build
+  if not job then return { "build.yaml has no `build` job" } end
+  local findings = {}
+  local checkout = step_uses(job, prefix("actions/checkout@"))
+  if not checkout or checkout.uses ~= p6m.repo.CHECKOUT then
+    findings[#findings + 1] = "the build job's checkout is " .. tostring(checkout and checkout.uses)
+      .. ", not " .. p6m.repo.CHECKOUT
+  end
+  local _, setup_at = step_uses(job, exact(lang.setup))
+  if not setup_at then findings[#findings + 1] = "the build job doesn't set up with " .. lang.setup end
+  local cut, cut_at = step_uses(job, exact(lang.cut_tag))
+  if not cut then
+    findings[#findings + 1] = "the build job doesn't cut a version with " .. lang.cut_tag
+  else
+    if cut["if"] ~= MAIN_ONLY then
+      findings[#findings + 1] = "the cut step must run only on main (if: " .. MAIN_ONLY .. ")"
+    end
+    if cut.id ~= "cut-patch" then findings[#findings + 1] = "the cut step's id is not cut-patch" end
+  end
+  local build, build_at = step_uses(job, exact(lang.build))
+  if not build then
+    findings[#findings + 1] = "the build job doesn't build with " .. lang.build
+  else
+    for k, v in pairs(lang.build_with or {}) do
+      local got = build["with"] and build["with"][k]
+      if tostring(got) ~= tostring(v) then
+        findings[#findings + 1] = "the build step sets " .. k .. " to " .. tostring(got) .. ", not " .. tostring(v)
+      end
+    end
+    if (setup_at and setup_at > build_at) or (cut_at and cut_at > build_at) then
+      findings[#findings + 1] = "the build step runs before setup or the cut"
+    end
+  end
+  local outputs = job.outputs or {}
+  for _, k in ipairs({ "version", "tag" }) do
+    if outputs[k] ~= "${{ steps.cut-patch.outputs." .. k .. " }}" then
+      findings[#findings + 1] = "the build job's `" .. k .. "` outputs aren't the cut step's"
+    end
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-ci-image"] = function(root)
+  local wf = build_workflow(root)
+  if not wf then return { "no .github/workflows/build.yaml" } end
+  local job = wf.jobs and wf.jobs.image
+  if not job then return { "build.yaml has no `image` job" } end
+  local findings = {}
+  local needs = needs_of(job)
+  if not (needs.build and needs.platforms) then
+    findings[#findings + 1] = "the image job needs build and platforms"
+  end
+  local step = step_uses(job, prefix("docker/build-push-action@"))
+  if not step then
+    findings[#findings + 1] = "the image job doesn't use docker/build-push-action"
+    return findings
+  end
+  local with = step["with"] or {}
+  if with.file ~= ".platform/docker/prd/Dockerfile" then
+    findings[#findings + 1] = "the image builds " .. tostring(with.file) .. ", not .platform/docker/prd/Dockerfile"
+  end
+  local outputs = tostring(with.outputs or "")
+  if not outputs:find("push-by-digest=true", 1, true) then
+    findings[#findings + 1] = "the image doesn't push by digest"
+  end
+  if not outputs:find("push=${{ " .. MAIN_ONLY .. " }}", 1, true) then
+    findings[#findings + 1] = "the image must push only on main (push=${{ " .. MAIN_ONLY .. " }})"
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-ci-publish"] = function(root)
+  local wf = build_workflow(root)
+  if not wf then return { "no .github/workflows/build.yaml" } end
+  local job = wf.jobs and wf.jobs.publish
+  if not job then return { "build.yaml has no `publish` job" } end
+  local findings = {}
+  if job["if"] ~= MAIN_ONLY then
+    findings[#findings + 1] = "the publish job must run only on main (if: " .. MAIN_ONLY .. ")"
+  end
+  local needs = needs_of(job)
+  if not (needs.build and needs.image) then findings[#findings + 1] = "the publish job needs build and image" end
+  local release = step_uses(job, prefix("ncipollo/release-action@"))
+  if not release then
+    findings[#findings + 1] = "the publish job creates no GitHub release"
+  else
+    local with = release["with"] or {}
+    if with.tag ~= "${{ needs.build.outputs.tag }}" then
+      findings[#findings + 1] = "the release isn't at the cut tag"
+    end
+    if not tostring(with.artifacts or ""):find("digest.txt", 1, true) then
+      findings[#findings + 1] = "the release doesn't carry digest.txt"
+    end
+  end
+  local dispatch = step_uses(job, exact("p6m-actions/platform-application-manifest-dispatch@v1"))
+  if not dispatch then
+    findings[#findings + 1] = "the publish job doesn't dispatch with p6m-actions/platform-application-manifest-dispatch@v1"
+  else
+    local with = dispatch["with"] or {}
+    if with.environment ~= "dev" then
+      findings[#findings + 1] = "the dispatch goes to " .. tostring(with.environment) .. ", not dev"
+    end
+    if not tostring(with.digest or ""):find("outputs%.digest") then
+      findings[#findings + 1] = "the dispatch doesn't carry the new digest"
+    end
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-ci-promote"] = function(root)
+  local wf = read_yaml(root .. "/.github/workflows/promote.yaml")
+  if not wf then return { "no .github/workflows/promote.yaml" } end
+  local findings = {}
+  local on = triggers(wf)
+  for event in pairs(on) do
+    if event ~= "workflow_dispatch" then
+      findings[#findings + 1] = "promote.yaml triggers on " .. tostring(event) .. "; it runs on workflow_dispatch only"
+    end
+  end
+  local inputs = (type(on.workflow_dispatch) == "table" and on.workflow_dispatch.inputs) or {}
+  if not on.workflow_dispatch then findings[#findings + 1] = "promote.yaml has no workflow_dispatch trigger" end
+  local env = inputs.environment
+  if table.concat((env and env.options) or {}, ",") ~= "stg,prd" then
+    findings[#findings + 1] = "promote.yaml's environment input must offer stg and prd"
+  end
+  if not inputs.tag then findings[#findings + 1] = "promote.yaml takes no release tag input" end
+  local found = false
+  for _, job in pairs(wf.jobs or {}) do
+    if step_uses(job, exact("p6m-actions/release-promote-to-environment@v1")) then found = true end
+  end
+  if not found then
+    findings[#findings + 1] = "promote.yaml doesn't use p6m-actions/release-promote-to-environment@v1"
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-deploy-loop-on-demand"] = function(root)
+  local wf = read_yaml(root .. "/.github/workflows/e2e.yaml")
+  if not wf then return { "no .github/workflows/e2e.yaml (the E2E Deploy Loop workflow)" } end
+  local findings = {}
+  local on = triggers(wf)
+  if not on.workflow_dispatch then
+    findings[#findings + 1] = "e2e.yaml doesn't run on workflow_dispatch"
+  else
+    local keep = type(on.workflow_dispatch) == "table" and on.workflow_dispatch.inputs
+      and on.workflow_dispatch.inputs.keep_resources
+    if not keep or keep.type ~= "boolean" then
+      findings[#findings + 1] = "e2e.yaml's workflow_dispatch has no boolean keep_resources input"
+    end
+  end
+  for _, event in ipairs({ "push", "pull_request" }) do
+    if on[event] ~= nil then findings[#findings + 1] = "e2e.yaml runs on " .. event .. "; it runs on demand only" end
+  end
+  local perms = wf.permissions
+  local only_read = type(perms) == "table" and perms.contents == "read"
+  for k in pairs(type(perms) == "table" and perms or {}) do
+    if k ~= "contents" then only_read = false end
+  end
+  if not only_read then findings[#findings + 1] = "e2e.yaml's token must be read-only (permissions: contents: read)" end
+  local run
+  for _, job in pairs(wf.jobs or {}) do
+    run = run or step_uses(job, exact(p6m.repo.RUN_ACTION))
+  end
+  if not run then
+    findings[#findings + 1] = "e2e.yaml doesn't run the suite with " .. p6m.repo.RUN_ACTION
+  elseif not (run["with"] and run["with"].profile == "e2e") then
+    findings[#findings + 1] = "e2e.yaml's run-action step must use profile: e2e"
+  end
+  return findings
+end
+
+p6m.rest.checks["rest-deploy-loop-suite"] = function(root)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml" } end
+  local m = toml.decode(fs.read(path))
+  local findings = {}
+  local dep = m.dependencies and m.dependencies.deploy
+  if dep ~= p6m.rest.DEPLOY_PACKAGE then
+    findings[#findings + 1] = "prova.toml's `deploy` dependency is " .. tostring(dep) .. ", not "
+      .. p6m.rest.DEPLOY_PACKAGE
+  end
+  local e2e = m.profiles and m.profiles.e2e
+  if not e2e or table.concat(e2e.proofs or {}, ",") ~= "e2e" then
+    findings[#findings + 1] = "prova.toml has no e2e profile with proofs = [\"e2e\"]"
+  end
+  if not e2e or e2e.jobs ~= 1 then findings[#findings + 1] = "the e2e profile must run jobs = 1" end
+  for _, p in ipairs((m.run and m.run.proofs) or {}) do
+    if p == "e2e" or p:match("^e2e/") then
+      findings[#findings + 1] = "the default proofs include e2e/; the loop must stay out of them"
+    end
+  end
+  local files = fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}
+  if #files == 0 then
+    findings[#findings + 1] = "no e2e/ suite"
+    return findings
+  end
+  local best
+  for _, f in ipairs(files) do
+    local src = fs.read(f)
+    if src:find('require%(%s*"deploy"%s*%)') then
+      if src:find("deploy%.flow%(") then
+        best = p6m.rest.DEPLOY_STEPS
+      else
+        local steps = {}
+        for key in src:gmatch('deploy%.step%(%s*[%w_]+%s*,%s*[%w_]+%s*,%s*"([%w_]+)"') do
+          steps[#steps + 1] = key
+        end
+        if not best or #steps > #best then best = steps end
+      end
+    end
+  end
+  if not best then
+    findings[#findings + 1] = "no e2e/ suite requires the deploy package"
+    return findings
+  end
+  local seen = {}
+  for _, k in ipairs(best) do seen[k] = true end
+  for _, k in ipairs(p6m.rest.DEPLOY_STEPS) do
+    if not seen[k] then findings[#findings + 1] = "the e2e suite never registers the " .. k .. " step" end
+  end
+  if #findings == 0 and table.concat(best, ",") ~= table.concat(p6m.rest.DEPLOY_STEPS, ",") then
+    findings[#findings + 1] = "the e2e suite registers the steps out of order: " .. table.concat(best, ", ")
+  end
+  return findings
+end
+
+-- ── The group ────────────────────────────────────────────────────────────────────────────────────
+
+local function rest_test(g, name, claim, fn)
+  g:test(name, { covers = REST_DOC .. claim }, function(t)
+    -- One assertion over the whole list, so a pass counts as one and a failure names every
+    -- finding at once.
+    t:expect(table.concat(fn(t), "\n"), "findings"):equals("")
+  end)
+end
+
+local API_TESTS = {
+  { "rest-health", "readiness and liveness answer on the management port" },
+  { "rest-create", "POST creates an entity: 201, id, displayName echoed" },
+  { "rest-read", "GET by id answers the entity" },
+  { "rest-list", "GET the collection lists every created entity" },
+  { "rest-update", "PUT updates the entity and a later GET shows it" },
+  { "rest-delete", "DELETE answers 204 and the entity is gone" },
+  { "rest-not-found", "an unknown id is 404 to GET, PUT and DELETE" },
+}
+
+--- §1, API probes, against a booted sut (`p6m.sut`, transport "rest", persistence selected).
+function p6m.rest.api(g, sut_fixture)
+  for _, c in ipairs(API_TESTS) do
+    rest_test(g, "REST: " .. c[2], c[1], function(t) return p6m.rest.probes[c[1]](t:use(sut_fixture)) end)
+  end
+end
+
+--- §2, the runtime contract: the live sut, plus the rendered project's manifest and Dockerfile.
+function p6m.rest.runtime(g, sut_fixture, project_fixture, spec)
+  local function root(t) return t:use(project_fixture):dir(spec.project_dir).path end
+  rest_test(g, "REST: listens on SERVER_PORT and MANAGEMENT_PORT", "rest-ports-from-env",
+    function(t) return p6m.rest.probes["rest-ports-from-env"](t:use(sut_fixture)) end)
+  rest_test(g, "REST: the manifest injects the ports and structured logging", "rest-manifest-env",
+    function(t) return p6m.rest.checks["rest-manifest-env"](root(t), spec) end)
+  rest_test(g, "REST: the readiness probe targets the management port", "rest-readiness-probe",
+    function(t) return p6m.rest.checks["rest-readiness-probe"](root(t), spec) end)
+  rest_test(g, "REST: SIGTERM stops the service cleanly", "rest-graceful-shutdown",
+    function(t) return p6m.rest.graceful_stop(t, t:use(sut_fixture)) end)
+end
+
+--- §3, the rendered CI's shape.
+function p6m.rest.ci(g, project_fixture, spec, language)
+  local lang = p6m.rest.language(language)
+  local function root(t) return t:use(project_fixture):dir(spec.project_dir).path end
+  for _, c in ipairs({
+    { "rest-ci-build", "REST CI: the build job sets up, cuts on main, builds and tests" },
+    { "rest-ci-image", "REST CI: the image builds on every change and pushes only on main" },
+    { "rest-ci-publish", "REST CI: main releases the digest and dispatches it to dev" },
+    { "rest-ci-promote", "REST CI: promote moves a release to stg or prd on demand" },
+  }) do
+    rest_test(g, c[2], c[1], function(t) return p6m.rest.checks[c[1]](root(t), spec, lang) end)
+  end
+end
+
+--- §4, the deploy loop, on the archetype repository at `root`.
+function p6m.rest.deploy_loop(g, root)
+  root = root or "."
+  rest_test(g, "deploy loop: runs on demand, read-only, on the e2e profile", "rest-deploy-loop-on-demand",
+    function() return p6m.rest.checks["rest-deploy-loop-on-demand"](root) end)
+  rest_test(g, "deploy loop: the e2e suite registers every step in order", "rest-deploy-loop-suite",
+    function() return p6m.rest.checks["rest-deploy-loop-suite"](root) end)
+  g:test("deploy loop: a fresh render reaches a running deployment", {
+    covers = REST_DOC .. "rest-deploy-loop-live",
+    promises = "needs a live cluster; discharged only by the E2E Deploy Loop workflow, never here",
+  }, function(t) p6m.rest.deploy_loop_live(t) end)
+end
+
+--- The whole REST contract in one call.
+---@param o { language: string|table, spec: table, sut: any, project: any, root: string? }
+function p6m.rest.contract(g, o)
+  assert(o and o.spec and o.sut and o.project, "p6m.rest.contract needs { language, spec, sut, project }")
+  local lang = p6m.rest.language(o.language)
+  p6m.rest.api(g, o.sut)
+  p6m.rest.runtime(g, o.sut, o.project, o.spec)
+  p6m.rest.ci(g, o.project, o.spec, lang)
+  p6m.rest.deploy_loop(g, o.root or ".")
 end
 
 return p6m

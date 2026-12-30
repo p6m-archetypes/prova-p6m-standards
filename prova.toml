@@ -28,3 +28,10 @@ p6m = { path = "." }
 [[specs.source]]
 type = "directory"
 path = "docs/standards.md"
+
+# The per-transport contracts (YP6M-5208 onward): one doc per transport under docs/design, each
+# claim proven here against fakes and in every adopting archetype against its real render. A
+# consumer reads them as `p6m:docs/design/...` by declaring a `type = "package"` spec source.
+[[specs.source]]
+type = "directory"
+path = "docs/design"
