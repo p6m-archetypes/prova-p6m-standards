@@ -350,9 +350,9 @@ dependencies, not the command path.
 
 Scope note: S10 proves the *always-run* command path (lint/test/build from a clean checkout).
 The main-branch-only path (docker publish, cut-tag, manifest dispatch, real org secrets/vars,
-`p6m-actions` internals) is deliberately out of scope — that is the e2e harness's tier
-(`p6m-archetypes/archetype-e2e-tests`), which renders into a real org and watches the real
-workflow. The two tiers meet at this seam and must not duplicate each other.
+`p6m-actions` internals) is deliberately out of scope — that is the deploy loop's tier
+(`p6m-archetypes/prova-p6m-deploy-loop`), which renders into a real org and watches the real
+workflow. (It replaced `archetype-e2e-tests`, archived 2026-12-30.) The two tiers meet at this seam and must not duplicate each other.
 
 ## 2b. The retrofit overlay archetypes — E1–E8 (2026-07-27; E8 2026-11-09)
 
