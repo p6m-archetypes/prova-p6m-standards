@@ -2300,6 +2300,33 @@ p6m.repo.rules["no-dev-docs"] = function(root)
   return findings
 end
 
+--- The p6m-archetypes repos a YAML text sources, as (line, "p6m-archetypes/<repo>", ref or nil).
+--- A source is a whole value, `key: URL` or `- URL`, quoted or not, whose URL names the repo over
+--- HTTPS or SSH and either ends in `.git` or carries a `#ref`: `source: <url>` in a catalog and the
+--- short form `org-prompts: <url>` alike. A link that goes past the repo (`/tree/main`), a bare
+--- `home:` link to the repo's page, and a commented-out line source nothing.
+function p6m.repo.sources(text)
+  local found, n = {}, 0
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    n = n + 1
+    do -- A commented-out line fails the whole-value shape below, so it sources nothing.
+      local prefix, lib, frag = line:match("^(%s*[^%s]*%s*[\"']?)https?://github%.com/(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)[\"']?%s*$")
+      if not lib then
+        prefix, lib, frag = line:match("^(%s*[^%s]*%s*[\"']?)git@github%.com:(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)[\"']?%s*$")
+      end
+      local is_value = prefix and (prefix:match("^%s*[%w_%-%.]+:%s*[\"']?$") or prefix:match("^%s*%-%s*[\"']?$"))
+      if is_value and (frag:sub(1, 1) == "#" or (frag == "" and lib:match("%.git$"))) then
+        found[#found + 1] = { n, lib, frag:match("^#(.+)$") }
+      end
+    end
+  end
+  local i = 0
+  return function()
+    i = i + 1
+    if found[i] then return found[i][1], found[i][2], found[i][3] end
+  end
+end
+
 --- R11: p6m refs float on a major tag — every p6m action a workflow, template or composite action
 --- uses, every p6m-archetypes library or archetype a catalog sources, and every Prova package
 --- the manifest pins. `vN.M` is a deliberate hold and passes; a full version, a SHA, a branch or
@@ -2318,10 +2345,8 @@ p6m.repo.rules["floating-majors"] = function(root)
     for at, action, ref in text:gmatch("()uses:%s*[\"']?(p6m%-actions/[%w%._%-/]+)@([^%s\"'#]+)") do
       if not p6m.repo.floats(ref) then refuse(rel .. ":" .. line_of(text, at), "uses " .. action, ref) end
     end
-    -- Only a `source:` sources: a link elsewhere (a chart's `home:`, a comment) pins nothing.
-    for at, lib, frag in text:gmatch("()source:%s*[\"']?https?://github%.com/(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)") do
-      local ref = frag:match("^#(.+)$")
-      if not p6m.repo.floats(ref) then refuse(rel .. ":" .. line_of(text, at), "sources " .. lib, ref) end
+    for n, lib, ref in p6m.repo.sources(text) do
+      if not p6m.repo.floats(ref) then refuse(rel .. ":" .. n, "sources " .. lib, ref) end
     end
   end
   local manifest = p6m.repo.manifest_path(root)
