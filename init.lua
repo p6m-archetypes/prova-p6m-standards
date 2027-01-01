@@ -2280,7 +2280,8 @@ local DEV_DOC_PATTERNS = {
   { "/tree/dev%f[^%w_%-]", "links the dev tree" },
   { "/blob/dev%f[^%w_%-]", "links a file on dev" },
   { "ref=dev%f[^%w_%-]", "asks for ref=dev" },
-  { "%f[%w`]`?dev`?%s+branch", "describes the dev branch" },
+  -- A frontier of [%w_`-]: `vX-dev` (repository-release's maintenance branches) isn't `dev`.
+  { "%f[%w_`%-]`?dev`?%s+branch", "describes the dev branch" },
   { "branch%s+`?dev%f[^%w_%-]", "describes the dev branch" },
 }
 

@@ -219,6 +219,23 @@ end)
 
 -- R11's accepted forms, and what it leaves to others: a minor pin is a deliberate hold, a path
 -- dependency is local, and third-party actions (actions/*, docker/*) are outside the rule.
+prova.describe("repository standard: no-dev-docs accepts what isn't the retired branch", function()
+  local accepted = {
+    { "a vX-dev maintenance branch, as repository-release documents",
+      { ["README.md"] = "# repo\n\n- Created from the current branch (`main` or a `vX-dev` branch)\n" } },
+    { "a v1-dev branch named without backticks",
+      { ["docs/release.md"] = "Cut the fix on the v1-dev branch, then release.\n" } },
+    { "a word that starts with dev",
+      { ["README.md"] = "# repo\n\nOpen the devcontainer branch picker, or see #devops and @devtools.\n" } },
+  }
+  for _, c in ipairs(accepted) do
+    prova.test("no-dev-docs accepts " .. c[1], { covers = COVERS }, function(t)
+      local hit = rules_hit(p6m.repo.check(repo(t, "archetype", c[2]), "archetype"))
+      t:expect(hit["no-dev-docs"]):is_nil()
+    end)
+  end
+end)
+
 prova.describe("repository standard: floating-majors accepts what floats", function()
   local accepted = {
     { "a minor pin on a p6m action",
