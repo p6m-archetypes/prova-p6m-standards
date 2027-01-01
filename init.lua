@@ -2318,7 +2318,8 @@ p6m.repo.rules["floating-majors"] = function(root)
     for at, action, ref in text:gmatch("()uses:%s*[\"']?(p6m%-actions/[%w%._%-/]+)@([^%s\"'#]+)") do
       if not p6m.repo.floats(ref) then refuse(rel .. ":" .. line_of(text, at), "uses " .. action, ref) end
     end
-    for at, lib, frag in text:gmatch("()github%.com/(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)") do
+    -- Only a `source:` sources: a link elsewhere (a chart's `home:`, a comment) pins nothing.
+    for at, lib, frag in text:gmatch("()source:%s*[\"']?https?://github%.com/(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)") do
       local ref = frag:match("^#(.+)$")
       if not p6m.repo.floats(ref) then refuse(rel .. ":" .. line_of(text, at), "sources " .. lib, ref) end
     end
@@ -2376,7 +2377,11 @@ p6m.repo.rules["editor-state-untracked"] = function(root)
   end
   if fs.exists(root .. "/.git") then
     local r = shell.run("git ls-files -- .luarc.json", { cwd = root })
-    if r.code == 0 and r.stdout:find("%.luarc%.json") then
+    if r.code ~= 0 then
+      -- Unknown is not untracked: a broken checkout is said, never passed.
+      findings[#findings + 1] = "couldn't ask git whether .luarc.json is tracked (git ls-files exit "
+        .. tostring(r.code) .. "); repair the checkout and run again"
+    elseif r.stdout:find("%.luarc%.json") then
       findings[#findings + 1] = ".luarc.json is tracked; delete it from the repo (it is regenerated)"
     end
   end

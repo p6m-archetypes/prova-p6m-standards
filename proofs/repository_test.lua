@@ -216,6 +216,10 @@ prova.describe("repository standard: floating-majors accepts what floats", funct
     { "a minor pin on a p6m action",
       { [".github/workflows/build.yaml"] = BUILD:gsub("rust%-build@v1", "rust-build@v1.4") } },
     { "a minor pin on a p6m library", { ["archetype.yaml"] = ARCHETYPE_YAML:gsub("library%.git#v1", "library.git#v1.4") } },
+    { "a p6m-archetypes link that sources nothing",
+      { ["chart/Chart.yaml"] = "apiVersion: v2\nname: x\nhome: https://github.com/p6m-archetypes/x\n"
+        .. "sources:\n  - https://github.com/p6m-archetypes/x/tree/main/chart\n",
+        [".github/workflows/build.yaml"] = "# See https://github.com/p6m-archetypes/x/issues/3\n" .. BUILD } },
     { "a Prova package on a major tag and one on a minor",
       { ["prova.toml"] = MANIFEST .. '\n[dependencies]\np6m = { git = "https://github.com/p6m-archetypes/prova-p6m-standards", tag = "v1" }\n'
         .. 'deploy = { git = "https://github.com/p6m-archetypes/prova-p6m-deploy-loop", tag = "v2.3" }\n'
@@ -253,6 +257,12 @@ prova.describe("repository standard: editor state is ignored and untracked", fun
   prova.test("editor-state-untracked accepts the unanchored spelling", { covers = COVERS }, function(t)
     local root = repo(t, "action", { [".gitignore"] = ".luarc.json\n" })
     t:expect(#p6m.repo.check(root, "action")):equals(0)
+  end)
+
+  prova.test("editor-state-untracked says so when git can't answer", { covers = COVERS }, function(t)
+    -- A broken checkout must not read as an untracked file.
+    local root = repo(t, "library", { [".git"] = "not a gitdir\n" })
+    t:expect(rules_hit(p6m.repo.check(root, "library"))["editor-state-untracked"]):equals(1)
   end)
 end)
 
