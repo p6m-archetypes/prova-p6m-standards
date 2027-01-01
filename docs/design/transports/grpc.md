@@ -33,15 +33,18 @@ The four parts are also callable on their own: `p6m.grpc.api`, `p6m.grpc.runtime
 and `p6m.grpc.deploy_loop`. A language not yet in `p6m.service.LANGUAGES` passes its row as
 `language = { setup = …, cut_tag = …, build = …, build_with = { … }, deploy_weekday = … }`.
 
-An archetype reads these claims in its own repository by declaring the package as a spec source,
-exactly as for REST:
+An archetype reads these claims in its own repository by declaring the package as a spec source:
 
 ```toml
 [[specs.source]]
 type = "package"
 package = "p6m"
-path = "docs/design"
+path = "docs/design/transports/grpc.md"
 ```
+
+Name this file, not the `docs/design` directory. The directory holds every transport's contract,
+and an archetype can't prove another transport's claims (rest.md's), so reading them all would
+fail its `prova attest` gate.
 
 ## The shared boundary
 

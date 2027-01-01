@@ -40,8 +40,12 @@ the package as a spec source:
 [[specs.source]]
 type = "package"
 package = "p6m"
-path = "docs/design"
+path = "docs/design/transports/rest.md"
 ```
+
+Name this file, not the `docs/design` directory. The directory holds every transport's contract,
+and an archetype can't prove another transport's claims (grpc.md's), so reading them all would
+fail its `prova attest` gate.
 
 ## 1. API probes
 
