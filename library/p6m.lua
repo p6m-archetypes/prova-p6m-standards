@@ -272,6 +272,58 @@ function p6m.empty.standards.archetype(g, s, opts) end
 ---@param opts { root: string? }?
 function p6m.pin_reminder(opts) end
 
+-- p6m.service — the transport-neutral half of every transport contract (YP6M-5209). The rules
+-- that read the manifest, Dockerfile, workflows, deploy loop or management port, implemented once
+-- and called by each transport's group with its descriptor.
+
+---@class p6m.Transport
+---@field name string            # claim prefix: "rest" | "grpc"
+---@field label string           # test-name prefix: "REST" | "gRPC"
+---@field doc string             # where the claims live, e.g. "docs/design/transports/grpc.md"
+---@field port_env string        # the service-port variable: "SERVER_PORT" | "GRPC_PORT"
+---@field port_protocol string?  # the protocol the service port is published with, when checked
+---@field deploy_hour integer    # UTC hour the weekly deploy loop starts
+
+p6m.service = {}
+---@type table<string, p6m.Transport>
+p6m.service.TRANSPORTS = {}
+---@type table<string, p6m.RestLanguage>
+p6m.service.LANGUAGES = {}
+---@type string[]
+p6m.service.DEPLOY_STEPS = {}
+---@type string
+p6m.service.DEPLOY_PACKAGE = ""
+---@type table<string, integer>
+p6m.service.DEPLOY_WEEKDAYS = {}
+---@type string
+p6m.service.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
+---@type string
+p6m.service.DEPLOY_SWITCH = "deploy-loop"
+--- Management-port probes: `health`, `management_port`, each `(sut) -> findings`.
+---@type table<string, fun(sut: table): string[]>
+p6m.service.probes = {}
+--- Neutral rules by name (no transport prefix): `(root, { transport, spec?, language? }) -> findings`.
+---@type table<string, fun(root: string, o: { transport: string|p6m.Transport, spec: table?, language: any? }): string[]>
+p6m.service.checks = {}
+---@param transport string|p6m.Transport
+---@return p6m.Transport
+function p6m.service.transport(transport) end
+--- `p6m:<doc>#<name>-deploy-loop-live`.
+---@param transport string|p6m.Transport
+---@return string
+function p6m.service.live_claim(transport) end
+---@param language string|p6m.RestLanguage
+---@return p6m.RestLanguage
+function p6m.service.language(language) end
+---@return string[] findings
+function p6m.service.graceful_stop(t, sut) end
+function p6m.service.deploy_loop_live(t) end
+--- Register one test covering `<doc>#<name>-<rule>`; `fn(t)` answers findings.
+function p6m.service.test(g, transport, name, rule, fn) end
+function p6m.service.runtime(g, transport, sut_fixture, project_fixture, spec) end
+function p6m.service.ci(g, transport, project_fixture, spec, language) end
+function p6m.service.deploy_loop(g, transport, root, language) end
+
 -- p6m.rest — the REST transport contract (docs/design/transports/rest.md, YP6M-5208)
 
 ---@class p6m.RestLanguage

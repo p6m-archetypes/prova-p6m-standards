@@ -2683,23 +2683,50 @@ function p6m.standards.archetype(g, s, opts)
   p6m.empty.standards.hygiene(g, opts)
 end
 
--- ── The REST transport contract (YP6M-5208) ─────────────────────────────────────────────────────
+-- ── The transport-neutral service contract (YP6M-5208, extracted for YP6M-5209) ────────────────
 --
--- One group every REST service archetype runs, whatever its language: API probes against the
--- booted service, the runtime contract, the rendered CI's shape, and the deploy loop. The claims
--- are docs/design/transports/rest.md. Each rule is a function answering a list of findings
--- (strings naming what is wrong), so this package's own suite can drive it against fakes and an
--- archetype's suite against its real render. The facts that differ by language live in
--- `p6m.rest.LANGUAGES` and nowhere else.
+-- Most of a transport contract is not about the transport. Where the service listens and how the
+-- platform injects its ports, the readiness probe on the management port, a clean exit on SIGTERM,
+-- the rendered CI's shape and the deploy loop hold the same way for a REST service and a gRPC one.
+-- They are implemented once, here, and each transport's group calls them with its descriptor (its
+-- claim prefix, its doc, the env var that carries its service port). The API probes, and any
+-- runtime fact only one transport has, stay in that transport's own module (`p6m.rest`, and
+-- `p6m.grpc` next).
+--
+-- Each rule is a function answering a list of findings (strings naming what is wrong), so this
+-- package's own suite can drive it against fakes and an archetype's suite against its real render.
 
-p6m.rest = {}
+p6m.service = {}
 
-local REST_DOC = "docs/design/transports/rest.md#"
+--- The transports that run a contract. `name` prefixes every claim id (`rest-ci-build`), `doc` is
+--- where the claims live, `port_env` is the variable the manifest injects for the service port,
+--- `port_protocol` (when set) is the protocol the manifest must publish the service port with, and
+--- `deploy_hour` is the UTC hour the weekly deploy loop starts. REST leaves `port_protocol` unset,
+--- as its group never checked it.
+p6m.service.TRANSPORTS = {
+  rest = { name = "rest", label = "REST", doc = "docs/design/transports/rest.md", port_env = "SERVER_PORT",
+    deploy_hour = 6 },
+}
 
---- Per-language facts the group needs: the p6m-actions that set the toolchain up, cut the version
---- and build, and the build inputs that turn tests on. A language joins this table when its REST
---- archetype adopts the contract; until then it can pass its own row as `language = { ... }`.
-p6m.rest.LANGUAGES = {
+--- A transport's descriptor: a key of `p6m.service.TRANSPORTS`, or a descriptor passed through.
+function p6m.service.transport(transport)
+  if type(transport) == "table" then return transport end
+  return assert(p6m.service.TRANSPORTS[transport],
+    "p6m.service: no transport " .. tostring(transport) .. "; add it to p6m.service.TRANSPORTS")
+end
+
+--- The claim a transport's live deploy loop attests, as an adopting archetype names it.
+function p6m.service.live_claim(transport)
+  local T = p6m.service.transport(transport)
+  return "p6m:" .. T.doc .. "#" .. T.name .. "-deploy-loop-live"
+end
+
+--- Per-language facts the groups need: the p6m-actions that set the toolchain up, cut the version
+--- and build, and the build inputs that turn tests on. They depend on the language, not the
+--- transport, so a language's REST and gRPC archetypes share one row. A language joins this table
+--- when its first archetype adopts a contract; until then it can pass its own row as
+--- `language = { ... }`.
+p6m.service.LANGUAGES = {
   dotnet = {
     setup = "p6m-actions/dotnet-setup@v1",
     cut_tag = "p6m-actions/dotnet-cut-tag@v1",
@@ -2710,37 +2737,670 @@ p6m.rest.LANGUAGES = {
 }
 
 --- The deploy loop's steps, in the order `prova-p6m-deploy-loop` runs them (its `deploy.order`).
-p6m.rest.DEPLOY_STEPS = { "preflight", "render", "push", "build", "release", "platform",
+--- A mirror: if that package changes its steps, this list changes with it.
+p6m.service.DEPLOY_STEPS = { "preflight", "render", "push", "build", "release", "platform",
   "argo_appears", "argo_healthy", "deployment_healthy", "digest_deployed", "pods_stable" }
-p6m.rest.DEPLOY_PACKAGE = "p6m-archetypes/prova-p6m-deploy-loop@v1"
+p6m.service.DEPLOY_PACKAGE = "p6m-archetypes/prova-p6m-deploy-loop@v1"
 
 --- The deploy loop runs weekly, one language per night, so scheduled loops never meet on the shared
 --- ArgoCD and .platform repository (decided 2026-12-30). Cron day-of-week: 1 = Monday. Six
---- languages and five weekdays, so rust takes Saturday.
-p6m.rest.DEPLOY_WEEKDAYS = { dotnet = 1, python = 2, typescript = 3, golang = 4, java = 5, rust = 6 }
-p6m.rest.DEPLOY_HOUR = 6
-p6m.rest.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
+--- languages and five weekdays, so rust takes Saturday. A language's REST and gRPC loops share its
+--- night and start at their transport's `deploy_hour`.
+p6m.service.DEPLOY_WEEKDAYS = { dotnet = 1, python = 2, typescript = 3, golang = 4, java = 5, rust = 6 }
+p6m.service.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
 --- The switch that holds the live loop back from every run but the E2E Deploy Loop's own.
-p6m.rest.DEPLOY_SWITCH = "deploy-loop"
-p6m.rest.LIVE_CLAIM = "p6m:docs/design/transports/rest.md#rest-deploy-loop-live"
+p6m.service.DEPLOY_SWITCH = "deploy-loop"
 local WEEKDAY_NAMES = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" }
 local CRON_DAYS = { mon = 1, tue = 2, wed = 3, thu = 4, fri = 5, sat = 6, sun = 7, ["0"] = 7, ["7"] = 7 }
 
 local function deploy_weekday(language)
   if type(language) == "table" then
-    return assert(language.deploy_weekday, "p6m.rest: this LANGUAGES row has no deploy_weekday")
+    return assert(language.deploy_weekday, "p6m.service: this LANGUAGES row has no deploy_weekday")
   end
-  return assert(p6m.rest.DEPLOY_WEEKDAYS[language],
-    "p6m.rest: no deploy weekday for " .. tostring(language) .. "; add it to p6m.rest.DEPLOY_WEEKDAYS")
+  return assert(p6m.service.DEPLOY_WEEKDAYS[language],
+    "p6m.service: no deploy weekday for " .. tostring(language) .. "; add it to p6m.service.DEPLOY_WEEKDAYS")
 end
 
---- A language's row: a key of `p6m.rest.LANGUAGES`, or a row table passed through.
-function p6m.rest.language(language)
+--- A language's row: a key of `p6m.service.LANGUAGES`, or a row table passed through.
+function p6m.service.language(language)
   if type(language) == "table" then return language end
-  return assert(p6m.rest.LANGUAGES[language],
-    "p6m.rest: no LANGUAGES row for " .. tostring(language)
+  return assert(p6m.service.LANGUAGES[language],
+    "p6m.service: no LANGUAGES row for " .. tostring(language)
       .. "; add one, or pass language = { setup, cut_tag, build, build_with }")
 end
+
+--- *-graceful-shutdown: boot a second container from the sut's image with the sut's env (on its
+--- network, so a DB-backed service can start), wait for readiness on the management port, SIGTERM
+--- it with `docker stop -t 10`, and read the exit code. `docker stop` kills at the deadline, so a
+--- process that ignores the signal exits 137. Readiness is HTTP on the management port for every
+--- transport (S5), which is why this is shared.
+---@param t any test context (owns the container's removal)
+---@param sut { image: string, env: table<string,string>, network: string? }
+function p6m.service.graceful_stop(t, sut)
+  local findings = {}
+  -- Unique across concurrent runs sharing one docker daemon: the project, the clock and a random
+  -- part. Only this container is ever removed, and only after this call started it.
+  local name = "p6m-sigterm-" .. ((sut.id and sut.id.project_name) or "service") .. "-"
+    .. tostring(os.time()) .. "-" .. tostring(math.random(1, 1e9))
+  local argv = { "docker", "run", "-d", "--name", name,
+    "-p", "127.0.0.1::" .. tostring(p6m.MANAGEMENT_PORT) }
+  if sut.network then
+    argv[#argv + 1] = "--network"
+    argv[#argv + 1] = sut.network
+  end
+  local keys = {}
+  for k in pairs(sut.env or {}) do keys[#keys + 1] = k end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    argv[#argv + 1] = "-e"
+    argv[#argv + 1] = k .. "=" .. tostring(sut.env[k])
+  end
+  argv[#argv + 1] = sut.image
+  local started = shell.run(argv, { timeout = "60s" })
+  if started.code ~= 0 then
+    return { "could not start the image: " .. tostring(started.stderr) }
+  end
+  t:defer(function() pcall(shell.run, { "docker", "rm", "-f", name }, { timeout = "30s" }) end)
+
+  local port = shell.run({ "docker", "port", name, tostring(p6m.MANAGEMENT_PORT) .. "/tcp" }, { timeout = "30s" })
+  local host_port = tostring(port.stdout or ""):match(":(%d+)")
+  if not host_port then return { "the management port wasn't published: " .. tostring(port.stdout) } end
+  local ready = pcall(http.wait_for, "http://127.0.0.1:" .. host_port .. "/health/readiness",
+    { timeout = "120s" })
+  if not ready then return { "the second boot never answered readiness" } end
+
+  local stopped = shell.run({ "docker", "stop", "-t", "10", name }, { timeout = "60s" })
+  if stopped.code ~= 0 then return { "docker stop failed: " .. tostring(stopped.stderr) } end
+  local inspected = shell.run({ "docker", "inspect", name }, { timeout = "30s" })
+  local state = inspected.code == 0 and json.decode(inspected.stdout)
+  local code = state and state[1] and state[1].State and state[1].State.ExitCode
+  if code == 137 then
+    findings[#findings + 1] = "the service ignored SIGTERM: docker killed it after 10s (exit 137)"
+  elseif code ~= 0 then
+    findings[#findings + 1] = "on SIGTERM the service exited " .. tostring(code) .. ", not 0"
+  end
+  return findings
+end
+
+--- Probes over the HTTP management port, which every transport serves identically (S5). Each
+--- takes a sut with a `management` http client and answers findings.
+p6m.service.probes = {}
+
+local function management_json(res)
+  local ok, v = pcall(function() return res:json() end)
+  return ok and v or nil
+end
+
+--- Readiness and liveness answer 200 with a JSON object carrying `status`.
+p6m.service.probes.health = function(sut)
+  local findings = {}
+  for _, path in ipairs({ "/health/readiness", "/health/liveness" }) do
+    local res = sut.management:get(path)
+    local body = management_json(res)
+    if res.status ~= 200 then
+      findings[#findings + 1] = path .. " on the management port answered " .. res.status .. ", not 200"
+    end
+    if type(body) ~= "table" or body.status == nil then
+      findings[#findings + 1] = path .. " answered no JSON object with a `status` field"
+    end
+  end
+  return findings
+end
+
+--- The management half of *-ports-from-env: readiness answers on MANAGEMENT_PORT.
+p6m.service.probes.management_port = function(sut)
+  local mok, mres = pcall(function() return sut.management:get("/health/readiness") end)
+  if not mok or mres.status ~= 200 then
+    return { "nothing answered readiness on MANAGEMENT_PORT" }
+  end
+  return {}
+end
+
+--- *-deploy-loop-live has no hermetic subject. In an archetype the e2e flow covers it behind the
+--- `deploy-loop` switch; in this package the covering proof sits behind the same switch and, if
+--- someone throws it here, fails loud rather than pretend.
+function p6m.service.deploy_loop_live(t)
+  error("the deploy loop needs a live cluster: it runs only in the E2E Deploy Loop workflow"
+    .. " (prova -p e2e), never in a hermetic suite")
+end
+
+-- ── Hermetic checks (rendered project, archetype repository) ─────────────────────────────────────
+
+local function read_yaml(path)
+  if not fs.exists(path) then return nil end
+  return yaml.decode(fs.read(path))
+end
+
+local function triggers(doc)
+  local on = doc[true] or doc["on"]
+  if type(on) == "string" then return { [on] = {} } end
+  if type(on) == "table" and on[1] ~= nil then
+    local out = {}
+    for _, e in ipairs(on) do out[e] = {} end
+    return out
+  end
+  return on or {}
+end
+
+local function needs_of(job)
+  local n = job and job.needs
+  if type(n) == "string" then return { [n] = true } end
+  local out = {}
+  for _, x in ipairs(n or {}) do out[x] = true end
+  return out
+end
+
+local function step_uses(job, pred)
+  for i, step in ipairs((job and job.steps) or {}) do
+    if step.uses and pred(step.uses) then return step, i end
+  end
+end
+
+local function exact(ref) return function(u) return u == ref end end
+local function prefix(p) return function(u) return u:sub(1, #p) == p end end
+
+local MAIN_ONLY = "github.ref_name == 'main'"
+
+--- The neutral rules, keyed without a transport prefix. Each takes the directory it reads (the
+--- rendered project, or the archetype repository for the deploy loop) and
+--- `o = { transport, spec, language }`; a transport's claim id is `<name>-<rule>`.
+p6m.service.checks = {}
+
+p6m.service.checks["manifest-env"] = function(root, o)
+  local T, spec = p6m.service.transport(o.transport), o.spec
+  local findings = {}
+  local app = read_yaml(root .. "/.platform/kubernetes/base/application.yaml")
+  if not app then return { "no .platform/kubernetes/base/application.yaml" } end
+  local config = (app.spec and app.spec.config) or {}
+  local want = {
+    [T.port_env] = tostring(spec.service_port),
+    MANAGEMENT_PORT = tostring(spec.management_port),
+    LOGGING_STRUCTURED = "true",
+  }
+  for _, k in ipairs({ T.port_env, "MANAGEMENT_PORT", "LOGGING_STRUCTURED" }) do
+    if tostring(config[k]) ~= want[k] then
+      findings[#findings + 1] = "the PlatformApplication sets " .. k .. " to " .. tostring(config[k])
+        .. ", not " .. want[k]
+    end
+  end
+  local published = {}
+  for _, p in ipairs((app.spec and app.spec.deployment and app.spec.deployment.ports) or {}) do
+    published[tonumber(p.port) or -1] = p.protocol or true
+  end
+  if T.port_protocol and published[spec.service_port]
+    and published[spec.service_port] ~= T.port_protocol then
+    findings[#findings + 1] = "the PlatformApplication publishes port " .. spec.service_port .. " with protocol "
+      .. tostring(published[spec.service_port]) .. ", not " .. T.port_protocol
+  end
+  local exposed = {}
+  local dockerfile = root .. "/.platform/docker/prd/Dockerfile"
+  for line in (fs.exists(dockerfile) and fs.read(dockerfile) or ""):gmatch("[^\n]+") do
+    local rest = line:match("^%s*EXPOSE%s+(.+)$")
+    for p in (rest or ""):gmatch("(%d+)") do exposed[tonumber(p)] = true end
+  end
+  for _, port in ipairs({ spec.service_port, spec.management_port }) do
+    if not published[port] then
+      findings[#findings + 1] = "the PlatformApplication publishes no port " .. port
+    end
+    if not exposed[port] then
+      findings[#findings + 1] = "the production Dockerfile doesn't EXPOSE " .. port
+    end
+  end
+  return findings
+end
+
+p6m.service.checks["readiness-probe"] = function(root, o)
+  local spec = o.spec
+  local app = read_yaml(root .. "/.platform/kubernetes/base/application.yaml")
+  if not app then return { "no .platform/kubernetes/base/application.yaml" } end
+  local probe = app.spec and app.spec.deployment and app.spec.deployment.readinessProbe
+  if not probe then return { "the PlatformApplication has no readinessProbe" } end
+  local findings = {}
+  if tonumber(probe.port) ~= spec.management_port then
+    findings[#findings + 1] = "the readinessProbe targets port " .. tostring(probe.port)
+      .. ", not the management port " .. spec.management_port
+  end
+  if probe.path ~= "/health/readiness" then
+    findings[#findings + 1] = "the readinessProbe path is " .. tostring(probe.path) .. ", not /health/readiness"
+  end
+  return findings
+end
+
+local function build_workflow(root)
+  return read_yaml(root .. "/.github/workflows/build.yaml")
+end
+
+p6m.service.checks["ci-build"] = function(root, o)
+  local lang = p6m.service.language(o.language)
+  local wf = build_workflow(root)
+  if not wf then return { "no .github/workflows/build.yaml" } end
+  local job = wf.jobs and wf.jobs.build
+  if not job then return { "build.yaml has no `build` job" } end
+  local findings = {}
+  local checkout = step_uses(job, prefix("actions/checkout@"))
+  if not checkout or checkout.uses ~= p6m.repo.CHECKOUT then
+    findings[#findings + 1] = "the build job's checkout is " .. tostring(checkout and checkout.uses)
+      .. ", not " .. p6m.repo.CHECKOUT
+  end
+  local _, setup_at = step_uses(job, exact(lang.setup))
+  if not setup_at then findings[#findings + 1] = "the build job doesn't set up with " .. lang.setup end
+  local cut, cut_at = step_uses(job, exact(lang.cut_tag))
+  if not cut then
+    findings[#findings + 1] = "the build job doesn't cut a version with " .. lang.cut_tag
+  else
+    if cut["if"] ~= MAIN_ONLY then
+      findings[#findings + 1] = "the cut step must run only on main (if: " .. MAIN_ONLY .. ")"
+    end
+    if cut.id ~= "cut-patch" then findings[#findings + 1] = "the cut step's id is not cut-patch" end
+  end
+  local build, build_at = step_uses(job, exact(lang.build))
+  if not build then
+    findings[#findings + 1] = "the build job doesn't build with " .. lang.build
+  else
+    for k, v in pairs(lang.build_with or {}) do
+      local got = build["with"] and build["with"][k]
+      if tostring(got) ~= tostring(v) then
+        findings[#findings + 1] = "the build step sets " .. k .. " to " .. tostring(got) .. ", not " .. tostring(v)
+      end
+    end
+    if (setup_at and setup_at > build_at) or (cut_at and cut_at > build_at) then
+      findings[#findings + 1] = "the build step runs before setup or the cut"
+    end
+  end
+  local outputs = job.outputs or {}
+  for _, k in ipairs({ "version", "tag" }) do
+    if outputs[k] ~= "${{ steps.cut-patch.outputs." .. k .. " }}" then
+      findings[#findings + 1] = "the build job's `" .. k .. "` outputs aren't the cut step's"
+    end
+  end
+  return findings
+end
+
+p6m.service.checks["ci-image"] = function(root)
+  local wf = build_workflow(root)
+  if not wf then return { "no .github/workflows/build.yaml" } end
+  local job = wf.jobs and wf.jobs.image
+  if not job then return { "build.yaml has no `image` job" } end
+  local findings = {}
+  local needs = needs_of(job)
+  if not (needs.build and needs.platforms) then
+    findings[#findings + 1] = "the image job needs build and platforms"
+  end
+  local step = step_uses(job, prefix("docker/build-push-action@"))
+  if not step then
+    findings[#findings + 1] = "the image job doesn't use docker/build-push-action"
+    return findings
+  end
+  local with = step["with"] or {}
+  if with.file ~= ".platform/docker/prd/Dockerfile" then
+    findings[#findings + 1] = "the image builds " .. tostring(with.file) .. ", not .platform/docker/prd/Dockerfile"
+  end
+  local outputs = tostring(with.outputs or "")
+  if not outputs:find("push-by-digest=true", 1, true) then
+    findings[#findings + 1] = "the image doesn't push by digest"
+  end
+  if not outputs:find("push=${{ " .. MAIN_ONLY .. " }}", 1, true) then
+    findings[#findings + 1] = "the image must push only on main (push=${{ " .. MAIN_ONLY .. " }})"
+  end
+  return findings
+end
+
+p6m.service.checks["ci-publish"] = function(root)
+  local wf = build_workflow(root)
+  if not wf then return { "no .github/workflows/build.yaml" } end
+  local job = wf.jobs and wf.jobs.publish
+  if not job then return { "build.yaml has no `publish` job" } end
+  local findings = {}
+  if job["if"] ~= MAIN_ONLY then
+    findings[#findings + 1] = "the publish job must run only on main (if: " .. MAIN_ONLY .. ")"
+  end
+  local needs = needs_of(job)
+  if not (needs.build and needs.image) then findings[#findings + 1] = "the publish job needs build and image" end
+  local release = step_uses(job, prefix("ncipollo/release-action@"))
+  if not release then
+    findings[#findings + 1] = "the publish job creates no GitHub release"
+  else
+    local with = release["with"] or {}
+    if with.tag ~= "${{ needs.build.outputs.tag }}" then
+      findings[#findings + 1] = "the release isn't at the cut tag"
+    end
+    if not tostring(with.artifacts or ""):find("digest.txt", 1, true) then
+      findings[#findings + 1] = "the release doesn't carry digest.txt"
+    end
+  end
+  local dispatch = step_uses(job, exact("p6m-actions/platform-application-manifest-dispatch@v1"))
+  if not dispatch then
+    findings[#findings + 1] = "the publish job doesn't dispatch with p6m-actions/platform-application-manifest-dispatch@v1"
+  else
+    local with = dispatch["with"] or {}
+    if with.environment ~= "dev" then
+      findings[#findings + 1] = "the dispatch goes to " .. tostring(with.environment) .. ", not dev"
+    end
+    if not tostring(with.digest or ""):find("outputs%.digest") then
+      findings[#findings + 1] = "the dispatch doesn't carry the new digest"
+    end
+  end
+  return findings
+end
+
+p6m.service.checks["ci-promote"] = function(root)
+  local wf = read_yaml(root .. "/.github/workflows/promote.yaml")
+  if not wf then return { "no .github/workflows/promote.yaml" } end
+  local findings = {}
+  local on = triggers(wf)
+  for event in pairs(on) do
+    if event ~= "workflow_dispatch" then
+      findings[#findings + 1] = "promote.yaml triggers on " .. tostring(event) .. "; it runs on workflow_dispatch only"
+    end
+  end
+  local inputs = (type(on.workflow_dispatch) == "table" and on.workflow_dispatch.inputs) or {}
+  if not on.workflow_dispatch then findings[#findings + 1] = "promote.yaml has no workflow_dispatch trigger" end
+  local env = inputs.environment
+  if table.concat((env and env.options) or {}, ",") ~= "stg,prd" then
+    findings[#findings + 1] = "promote.yaml's environment input must offer stg and prd"
+  end
+  if not inputs.tag then findings[#findings + 1] = "promote.yaml takes no release tag input" end
+  local found = false
+  for _, job in pairs(wf.jobs or {}) do
+    if step_uses(job, exact("p6m-actions/release-promote-to-environment@v1")) then found = true end
+  end
+  if not found then
+    findings[#findings + 1] = "promote.yaml doesn't use p6m-actions/release-promote-to-environment@v1"
+  end
+  return findings
+end
+
+p6m.service.checks["deploy-loop-on-demand"] = function(root, o)
+  local T = p6m.service.transport(o.transport)
+  local live = p6m.service.live_claim(T)
+  local wf = read_yaml(root .. "/.github/workflows/e2e.yaml")
+  if not wf then return { "no .github/workflows/e2e.yaml (the E2E Deploy Loop workflow)" } end
+  local findings = {}
+  local on = triggers(wf)
+  if not on.workflow_dispatch then
+    findings[#findings + 1] = "e2e.yaml doesn't run on workflow_dispatch"
+  else
+    local keep = type(on.workflow_dispatch) == "table" and on.workflow_dispatch.inputs
+      and on.workflow_dispatch.inputs.keep_resources
+    if not keep or keep.type ~= "boolean" then
+      findings[#findings + 1] = "e2e.yaml's workflow_dispatch has no boolean keep_resources input"
+    end
+  end
+  for _, event in ipairs({ "push", "pull_request" }) do
+    if on[event] ~= nil then findings[#findings + 1] = "e2e.yaml runs on " .. event .. "; it runs on demand only" end
+  end
+  local perms = wf.permissions
+  local only_read = type(perms) == "table" and perms.contents == "read"
+  for k in pairs(type(perms) == "table" and perms or {}) do
+    if k ~= "contents" then only_read = false end
+  end
+  if not only_read then findings[#findings + 1] = "e2e.yaml's token must be read-only (permissions: contents: read)" end
+  local run
+  for _, job in pairs(wf.jobs or {}) do
+    run = run or step_uses(job, exact(p6m.repo.RUN_ACTION))
+  end
+  if not run then
+    findings[#findings + 1] = "e2e.yaml doesn't run the suite with " .. p6m.repo.RUN_ACTION
+  elseif not (run["with"] and run["with"].profile == "e2e") then
+    findings[#findings + 1] = "e2e.yaml's run-action step must use profile: e2e"
+  end
+  local attests = false
+  for _, job in pairs(wf.jobs or {}) do
+    for _, step in ipairs(job.steps or {}) do
+      local cmd = tostring(step.run or "")
+      if cmd:find("prova attest", 1, true) and cmd:find(T.name .. "-deploy-loop-live", 1, true) then attests = true end
+    end
+  end
+  if not attests then
+    findings[#findings + 1] = "e2e.yaml never runs `prova attest " .. live .. "` after the loop"
+  end
+  return findings
+end
+
+p6m.service.checks["deploy-loop-scheduled"] = function(root, o)
+  local T = p6m.service.transport(o.transport)
+  local day = deploy_weekday(o.language)
+  local wf = read_yaml(root .. "/.github/workflows/e2e.yaml")
+  if not wf then return { "no .github/workflows/e2e.yaml (the E2E Deploy Loop workflow)" } end
+  local findings = {}
+  local on = triggers(wf)
+  local crons = {}
+  for _, entry in ipairs(type(on.schedule) == "table" and on.schedule or {}) do
+    if type(entry) == "table" and entry.cron then crons[#crons + 1] = tostring(entry.cron) end
+  end
+  if #crons ~= 1 then
+    findings[#findings + 1] = "e2e.yaml must carry exactly one schedule cron, not " .. #crons
+  else
+    local minute, hour, dom, month, dow = crons[1]:match("^%s*(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s*$")
+    if tonumber(hour) ~= T.deploy_hour or not tonumber(minute) then
+      findings[#findings + 1] = "the loop runs at " .. tostring(hour) .. ":" .. tostring(minute)
+        .. string.format(" UTC, not about %02d:00 UTC", T.deploy_hour)
+    end
+    if dom ~= "*" or month ~= "*" or not dow or not CRON_DAYS[dow:lower()] and not tonumber(dow) then
+      findings[#findings + 1] = "the loop must run weekly on one day (cron `" .. crons[1] .. "`)"
+    else
+      local got = CRON_DAYS[dow:lower()] or tonumber(dow)
+      if got ~= day then
+        findings[#findings + 1] = "the loop runs on day " .. dow .. "; this language's night is "
+          .. WEEKDAY_NAMES[day] .. " (cron day " .. day .. ")"
+      end
+    end
+  end
+  local c = wf.concurrency
+  local group = type(c) == "table" and c.group or c
+  if group == nil then
+    findings[#findings + 1] = "e2e.yaml has no concurrency group"
+  elseif group ~= p6m.service.DEPLOY_CONCURRENCY then
+    findings[#findings + 1] = "e2e.yaml's concurrency group is " .. tostring(group) .. ", not "
+      .. p6m.service.DEPLOY_CONCURRENCY
+  end
+  if type(c) == "table" and c["cancel-in-progress"] == true then
+    findings[#findings + 1] = "cancel-in-progress must stay false: a cancelled loop skips its teardown"
+  end
+  return findings
+end
+
+p6m.service.checks["deploy-loop-suite"] = function(root)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml" } end
+  local m = toml.decode(fs.read(path))
+  local findings = {}
+  local dep = m.dependencies and m.dependencies.deploy
+  if dep ~= p6m.service.DEPLOY_PACKAGE then
+    findings[#findings + 1] = "prova.toml's `deploy` dependency is " .. tostring(dep) .. ", not "
+      .. p6m.service.DEPLOY_PACKAGE
+  end
+  local e2e = m.profiles and m.profiles.e2e
+  if not e2e or table.concat(e2e.proofs or {}, ",") ~= "e2e" then
+    findings[#findings + 1] = "prova.toml has no e2e profile with proofs = [\"e2e\"]"
+  end
+  if not e2e or e2e.jobs ~= 1 then findings[#findings + 1] = "the e2e profile must run jobs = 1" end
+  local files = fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}
+  if #files == 0 then
+    findings[#findings + 1] = "no e2e/ suite"
+    return findings
+  end
+  local best
+  for _, f in ipairs(files) do
+    local src = fs.read(f)
+    if src:find('require%(%s*"deploy"%s*%)') then
+      if src:find("deploy%.flow%(") then
+        best = p6m.service.DEPLOY_STEPS
+      else
+        local steps = {}
+        for key in src:gmatch('deploy%.step%(%s*[%w_]+%s*,%s*[%w_]+%s*,%s*"([%w_]+)"') do
+          steps[#steps + 1] = key
+        end
+        if not best or #steps > #best then best = steps end
+      end
+    end
+  end
+  if not best then
+    findings[#findings + 1] = "no e2e/ suite requires the deploy package"
+    return findings
+  end
+  local seen = {}
+  for _, k in ipairs(best) do seen[k] = true end
+  for _, k in ipairs(p6m.service.DEPLOY_STEPS) do
+    if not seen[k] then findings[#findings + 1] = "the e2e suite never registers the " .. k .. " step" end
+  end
+  if #findings == 0 and table.concat(best, ",") ~= table.concat(p6m.service.DEPLOY_STEPS, ",") then
+    findings[#findings + 1] = "the e2e suite registers the steps out of order: " .. table.concat(best, ", ")
+  end
+  return findings
+end
+
+--- *-deploy-loop-gated: the live claim's proof is the e2e flow, held back by the `deploy-loop`
+--- switch. The default run can see it (so `prova attest` reports it GATED, not missing), only the
+--- e2e profile throws the switch, and CI attests with `--gated=warn` so the gate stays visible
+--- without failing the build.
+p6m.service.checks["deploy-loop-gated"] = function(root, o)
+  local live = p6m.service.live_claim(o.transport)
+  local path = p6m.repo.manifest_path(root)
+  if not path then return { "no prova.toml" } end
+  local m = toml.decode(fs.read(path))
+  local findings = {}
+  local default_sees_e2e = false
+  for _, p in ipairs((m.run and m.run.proofs) or {}) do
+    if p == "e2e" then default_sees_e2e = true end
+  end
+  if not default_sees_e2e then
+    findings[#findings + 1] = "the default proofs leave e2e/ out, so attest finds no proof for the live"
+      .. " claim; add \"e2e\" to [run] proofs (the switch keeps the loop from running)"
+  end
+  local e2e = m.profiles and m.profiles.e2e
+  local thrown = false
+  for _, sw in ipairs((e2e and e2e.switches) or {}) do
+    if sw == p6m.service.DEPLOY_SWITCH then thrown = true end
+  end
+  if not thrown then
+    findings[#findings + 1] = "the e2e profile doesn't throw the switch: switches = [\"" .. p6m.service.DEPLOY_SWITCH .. "\"]"
+  end
+  local flow_src
+  for _, f in ipairs(fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}) do
+    local src = fs.read(f)
+    if src:find('require%(%s*"deploy"%s*%)') then flow_src = src end
+  end
+  if not flow_src then
+    findings[#findings + 1] = "no e2e/ suite requires the deploy package"
+    return findings
+  end
+  if flow_src:find("deploy%.flow%(") then
+    findings[#findings + 1] = "the e2e suite uses deploy.flow, which can't carry the switch or covers;"
+      .. " register the steps on your own prova.flow"
+    return findings
+  end
+  local opts = flow_src:match("prova%.flow%(%s*[^,]+,%s*(%b{})")
+  if not opts then
+    findings[#findings + 1] = "the e2e suite registers no prova.flow with options"
+    return findings
+  end
+  local sw = opts:match('switch%s*=%s*"([^"]*)"')
+  if not sw then
+    findings[#findings + 1] = "the deploy-loop flow has no switch, so every run would start it"
+  elseif sw ~= p6m.service.DEPLOY_SWITCH then
+    findings[#findings + 1] = "the deploy-loop flow sits behind switch " .. sw .. ", not " .. p6m.service.DEPLOY_SWITCH
+  end
+  local covers = opts:match('covers%s*=%s*"([^"]*)"')
+  if covers ~= live then
+    findings[#findings + 1] = "the deploy-loop flow covers " .. tostring(covers) .. ", not " .. live
+  end
+  local gated_warn = false
+  for _, wf in ipairs(p6m.repo.workflows(root)) do
+    for _, job in pairs(wf.doc.jobs or {}) do
+      for _, step in ipairs(job.steps or {}) do
+        local cmd = tostring(step.run or "")
+        if cmd:find("prova attest", 1, true) and cmd:find("--gated=warn", 1, true) then gated_warn = true end
+      end
+    end
+  end
+  if not gated_warn then
+    findings[#findings + 1] = "no CI step runs `prova attest --gated=warn`, so the gated live claim is"
+      .. " either unchecked or fails the build"
+  end
+  return findings
+end
+
+-- ── The shared groups ────────────────────────────────────────────────────────────────────────────
+
+--- One test per claim: `<transport>-<rule>` in the transport's doc. One assertion over the whole
+--- findings list, so a pass counts as one and a failure names every finding at once.
+function p6m.service.test(g, transport, name, rule, fn)
+  local T = p6m.service.transport(transport)
+  g:test(name, { covers = T.doc .. "#" .. T.name .. "-" .. rule }, function(t)
+    t:expect(table.concat(fn(t), "\n"), "findings"):equals("")
+  end)
+end
+
+--- The neutral half of §2, the runtime contract: the rendered manifest and Dockerfile, and a clean
+--- exit on SIGTERM. Each transport adds its own `*-ports-from-env` probe (it speaks the protocol).
+function p6m.service.runtime(g, transport, sut_fixture, project_fixture, spec)
+  local T = p6m.service.transport(transport)
+  local function root(t) return t:use(project_fixture):dir(spec.project_dir).path end
+  local o = { transport = T, spec = spec }
+  p6m.service.test(g, T, T.label .. ": the manifest injects the ports and structured logging", "manifest-env",
+    function(t) return p6m.service.checks["manifest-env"](root(t), o) end)
+  p6m.service.test(g, T, T.label .. ": the readiness probe targets the management port", "readiness-probe",
+    function(t) return p6m.service.checks["readiness-probe"](root(t), o) end)
+  p6m.service.test(g, T, T.label .. ": SIGTERM stops the service cleanly", "graceful-shutdown",
+    function(t) return p6m.service.graceful_stop(t, t:use(sut_fixture)) end)
+end
+
+--- §3, the rendered CI's shape.
+function p6m.service.ci(g, transport, project_fixture, spec, language)
+  local T = p6m.service.transport(transport)
+  local o = { transport = T, spec = spec, language = p6m.service.language(language) }
+  local function root(t) return t:use(project_fixture):dir(spec.project_dir).path end
+  for _, c in ipairs({
+    { "ci-build", "CI: the build job sets up, cuts on main, builds and tests" },
+    { "ci-image", "CI: the image builds on every change and pushes only on main" },
+    { "ci-publish", "CI: main releases the digest and dispatches it to dev" },
+    { "ci-promote", "CI: promote moves a release to stg or prd on demand" },
+  }) do
+    p6m.service.test(g, T, T.label .. " " .. c[2], c[1], function(t) return p6m.service.checks[c[1]](root(t), o) end)
+  end
+end
+
+--- §4, the deploy loop, on the archetype repository at `root`. The live claim itself is covered by
+--- the archetype's own e2e flow (behind the `deploy-loop` switch), not here.
+function p6m.service.deploy_loop(g, transport, root, language)
+  local T = p6m.service.transport(transport)
+  local o = { transport = T, language = language }
+  root = root or "."
+  for _, c in ipairs({
+    { "deploy-loop-on-demand", "deploy loop: runs on demand, read-only, on the e2e profile, then attests" },
+    { "deploy-loop-scheduled", "deploy loop: runs weekly on this language's night, in the shared group" },
+    { "deploy-loop-suite", "deploy loop: the e2e suite registers every step in order" },
+    { "deploy-loop-gated", "deploy loop: the live flow is gated by its switch and attested with --gated=warn" },
+  }) do
+    p6m.service.test(g, T, c[2], c[1], function() return p6m.service.checks[c[1]](root, o) end)
+  end
+end
+
+-- ── The REST transport contract (YP6M-5208) ─────────────────────────────────────────────────────
+--
+-- One group every REST service archetype runs, whatever its language: API probes against the
+-- booted service, the runtime contract, the rendered CI's shape, and the deploy loop. The claims
+-- are docs/design/transports/rest.md. The API probes and the ports probe are REST's own; the rest
+-- of the group is `p6m.service`, called with the REST descriptor. Every `p6m.rest.*` name that
+-- existed before the extraction still answers, so existing callers are unaffected.
+
+p6m.rest = {}
+
+local REST = p6m.service.TRANSPORTS.rest
+
+-- The shared tables, under their original names (the same tables, not copies).
+p6m.rest.LANGUAGES = p6m.service.LANGUAGES
+p6m.rest.DEPLOY_STEPS = p6m.service.DEPLOY_STEPS
+p6m.rest.DEPLOY_PACKAGE = p6m.service.DEPLOY_PACKAGE
+p6m.rest.DEPLOY_WEEKDAYS = p6m.service.DEPLOY_WEEKDAYS
+p6m.rest.DEPLOY_HOUR = REST.deploy_hour
+p6m.rest.DEPLOY_CONCURRENCY = p6m.service.DEPLOY_CONCURRENCY
+p6m.rest.DEPLOY_SWITCH = p6m.service.DEPLOY_SWITCH
+p6m.rest.LIVE_CLAIM = p6m.service.live_claim(REST)
+p6m.rest.language = p6m.service.language
+p6m.rest.graceful_stop = p6m.service.graceful_stop
+p6m.rest.deploy_loop_live = p6m.service.deploy_loop_live
 
 -- ── API probes (live, against a booted service) ─────────────────────────────────────────────────
 
@@ -2793,20 +3453,8 @@ end
 
 p6m.rest.probes = {}
 
-p6m.rest.probes["rest-health"] = function(sut)
-  local findings = {}
-  for _, path in ipairs({ "/health/readiness", "/health/liveness" }) do
-    local res = sut.management:get(path)
-    local body = rest_json(res)
-    if res.status ~= 200 then
-      findings[#findings + 1] = path .. " on the management port answered " .. res.status .. ", not 200"
-    end
-    if type(body) ~= "table" or body.status == nil then
-      findings[#findings + 1] = path .. " answered no JSON object with a `status` field"
-    end
-  end
-  return findings
-end
+-- Readiness and liveness on the management port: the shared probe, under REST's claim.
+p6m.rest.probes["rest-health"] = p6m.service.probes.health
 
 p6m.rest.probes["rest-create"] = function(sut)
   local findings = {}
@@ -2912,525 +3560,23 @@ p6m.rest.probes["rest-ports-from-env"] = function(sut)
     findings[#findings + 1] = "nothing answered GET " .. base .. " on SERVER_PORT ("
       .. (ok and ("status " .. res.status) or tostring(res)) .. ")"
   end
-  local mok, mres = pcall(function() return sut.management:get("/health/readiness") end)
-  if not mok or mres.status ~= 200 then
-    findings[#findings + 1] = "nothing answered readiness on MANAGEMENT_PORT"
-  end
+  for _, f in ipairs(p6m.service.probes.management_port(sut)) do findings[#findings + 1] = f end
   return findings
 end
 
---- rest-graceful-shutdown: boot a second container from the sut's image with the sut's env (on its
---- network, so a DB-backed service can start), wait for readiness, SIGTERM it with
---- `docker stop -t 10`, and read the exit code. `docker stop` kills at the deadline, so a process
---- that ignores the signal exits 137.
----@param t any test context (owns the container's removal)
----@param sut { image: string, env: table<string,string>, network: string? }
-function p6m.rest.graceful_stop(t, sut)
-  local findings = {}
-  -- Unique across concurrent runs sharing one docker daemon: the project, the clock and a random
-  -- part. Only this container is ever removed, and only after this call started it.
-  local name = "p6m-rest-sigterm-" .. ((sut.id and sut.id.project_name) or "service") .. "-"
-    .. tostring(os.time()) .. "-" .. tostring(math.random(1, 1e9))
-  local argv = { "docker", "run", "-d", "--name", name,
-    "-p", "127.0.0.1::" .. tostring(p6m.MANAGEMENT_PORT) }
-  if sut.network then
-    argv[#argv + 1] = "--network"
-    argv[#argv + 1] = sut.network
-  end
-  local keys = {}
-  for k in pairs(sut.env or {}) do keys[#keys + 1] = k end
-  table.sort(keys)
-  for _, k in ipairs(keys) do
-    argv[#argv + 1] = "-e"
-    argv[#argv + 1] = k .. "=" .. tostring(sut.env[k])
-  end
-  argv[#argv + 1] = sut.image
-  local started = shell.run(argv, { timeout = "60s" })
-  if started.code ~= 0 then
-    return { "could not start the image: " .. tostring(started.stderr) }
-  end
-  t:defer(function() pcall(shell.run, { "docker", "rm", "-f", name }, { timeout = "30s" }) end)
-
-  local port = shell.run({ "docker", "port", name, tostring(p6m.MANAGEMENT_PORT) .. "/tcp" }, { timeout = "30s" })
-  local host_port = tostring(port.stdout or ""):match(":(%d+)")
-  if not host_port then return { "the management port wasn't published: " .. tostring(port.stdout) } end
-  local ready = pcall(http.wait_for, "http://127.0.0.1:" .. host_port .. "/health/readiness",
-    { timeout = "120s" })
-  if not ready then return { "the second boot never answered readiness" } end
-
-  local stopped = shell.run({ "docker", "stop", "-t", "10", name }, { timeout = "60s" })
-  if stopped.code ~= 0 then return { "docker stop failed: " .. tostring(stopped.stderr) } end
-  local inspected = shell.run({ "docker", "inspect", name }, { timeout = "30s" })
-  local state = inspected.code == 0 and json.decode(inspected.stdout)
-  local code = state and state[1] and state[1].State and state[1].State.ExitCode
-  if code == 137 then
-    findings[#findings + 1] = "the service ignored SIGTERM: docker killed it after 10s (exit 137)"
-  elseif code ~= 0 then
-    findings[#findings + 1] = "on SIGTERM the service exited " .. tostring(code) .. ", not 0"
-  end
-  return findings
-end
-
---- rest-deploy-loop-live has no hermetic subject. In an archetype the e2e flow covers it behind the
---- `deploy-loop` switch; in this package the covering proof sits behind the same switch and, if
---- someone throws it here, fails loud rather than pretend.
-function p6m.rest.deploy_loop_live(t)
-  error("the deploy loop needs a live cluster: it runs only in the E2E Deploy Loop workflow"
-    .. " (prova -p e2e), never in a hermetic suite")
-end
-
--- ── Hermetic checks (rendered project, archetype repository) ─────────────────────────────────────
-
-local function read_yaml(path)
-  if not fs.exists(path) then return nil end
-  return yaml.decode(fs.read(path))
-end
-
-local function triggers(doc)
-  local on = doc[true] or doc["on"]
-  if type(on) == "string" then return { [on] = {} } end
-  if type(on) == "table" and on[1] ~= nil then
-    local out = {}
-    for _, e in ipairs(on) do out[e] = {} end
-    return out
-  end
-  return on or {}
-end
-
-local function needs_of(job)
-  local n = job and job.needs
-  if type(n) == "string" then return { [n] = true } end
-  local out = {}
-  for _, x in ipairs(n or {}) do out[x] = true end
-  return out
-end
-
-local function step_uses(job, pred)
-  for i, step in ipairs((job and job.steps) or {}) do
-    if step.uses and pred(step.uses) then return step, i end
-  end
-end
-
-local function exact(ref) return function(u) return u == ref end end
-local function prefix(p) return function(u) return u:sub(1, #p) == p end end
-
-local MAIN_ONLY = "github.ref_name == 'main'"
+-- ── The hermetic checks, under their REST claim ids ─────────────────────────────────────────────
+-- `p6m.rest.checks[claim](root, spec, language)`, as before the extraction: each one is the shared
+-- rule, called with the REST descriptor.
 
 p6m.rest.checks = {}
-
-p6m.rest.checks["rest-manifest-env"] = function(root, spec)
-  local findings = {}
-  local app = read_yaml(root .. "/.platform/kubernetes/base/application.yaml")
-  if not app then return { "no .platform/kubernetes/base/application.yaml" } end
-  local config = (app.spec and app.spec.config) or {}
-  local want = {
-    SERVER_PORT = tostring(spec.service_port),
-    MANAGEMENT_PORT = tostring(spec.management_port),
-    LOGGING_STRUCTURED = "true",
-  }
-  for _, k in ipairs({ "SERVER_PORT", "MANAGEMENT_PORT", "LOGGING_STRUCTURED" }) do
-    if tostring(config[k]) ~= want[k] then
-      findings[#findings + 1] = "the PlatformApplication sets " .. k .. " to " .. tostring(config[k])
-        .. ", not " .. want[k]
-    end
+for _, rule in ipairs({ "manifest-env", "readiness-probe", "ci-build", "ci-image", "ci-publish", "ci-promote",
+  "deploy-loop-on-demand", "deploy-loop-scheduled", "deploy-loop-suite", "deploy-loop-gated" }) do
+  p6m.rest.checks["rest-" .. rule] = function(root, spec, language)
+    return p6m.service.checks[rule](root, { transport = REST, spec = spec, language = language })
   end
-  local published = {}
-  for _, p in ipairs((app.spec and app.spec.deployment and app.spec.deployment.ports) or {}) do
-    published[tonumber(p.port) or -1] = true
-  end
-  local exposed = {}
-  local dockerfile = root .. "/.platform/docker/prd/Dockerfile"
-  for line in (fs.exists(dockerfile) and fs.read(dockerfile) or ""):gmatch("[^\n]+") do
-    local rest = line:match("^%s*EXPOSE%s+(.+)$")
-    for p in (rest or ""):gmatch("(%d+)") do exposed[tonumber(p)] = true end
-  end
-  for _, port in ipairs({ spec.service_port, spec.management_port }) do
-    if not published[port] then
-      findings[#findings + 1] = "the PlatformApplication publishes no port " .. port
-    end
-    if not exposed[port] then
-      findings[#findings + 1] = "the production Dockerfile doesn't EXPOSE " .. port
-    end
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-readiness-probe"] = function(root, spec)
-  local app = read_yaml(root .. "/.platform/kubernetes/base/application.yaml")
-  if not app then return { "no .platform/kubernetes/base/application.yaml" } end
-  local probe = app.spec and app.spec.deployment and app.spec.deployment.readinessProbe
-  if not probe then return { "the PlatformApplication has no readinessProbe" } end
-  local findings = {}
-  if tonumber(probe.port) ~= spec.management_port then
-    findings[#findings + 1] = "the readinessProbe targets port " .. tostring(probe.port)
-      .. ", not the management port " .. spec.management_port
-  end
-  if probe.path ~= "/health/readiness" then
-    findings[#findings + 1] = "the readinessProbe path is " .. tostring(probe.path) .. ", not /health/readiness"
-  end
-  return findings
-end
-
-local function build_workflow(root)
-  return read_yaml(root .. "/.github/workflows/build.yaml")
-end
-
-p6m.rest.checks["rest-ci-build"] = function(root, _, lang)
-  lang = p6m.rest.language(lang)
-  local wf = build_workflow(root)
-  if not wf then return { "no .github/workflows/build.yaml" } end
-  local job = wf.jobs and wf.jobs.build
-  if not job then return { "build.yaml has no `build` job" } end
-  local findings = {}
-  local checkout = step_uses(job, prefix("actions/checkout@"))
-  if not checkout or checkout.uses ~= p6m.repo.CHECKOUT then
-    findings[#findings + 1] = "the build job's checkout is " .. tostring(checkout and checkout.uses)
-      .. ", not " .. p6m.repo.CHECKOUT
-  end
-  local _, setup_at = step_uses(job, exact(lang.setup))
-  if not setup_at then findings[#findings + 1] = "the build job doesn't set up with " .. lang.setup end
-  local cut, cut_at = step_uses(job, exact(lang.cut_tag))
-  if not cut then
-    findings[#findings + 1] = "the build job doesn't cut a version with " .. lang.cut_tag
-  else
-    if cut["if"] ~= MAIN_ONLY then
-      findings[#findings + 1] = "the cut step must run only on main (if: " .. MAIN_ONLY .. ")"
-    end
-    if cut.id ~= "cut-patch" then findings[#findings + 1] = "the cut step's id is not cut-patch" end
-  end
-  local build, build_at = step_uses(job, exact(lang.build))
-  if not build then
-    findings[#findings + 1] = "the build job doesn't build with " .. lang.build
-  else
-    for k, v in pairs(lang.build_with or {}) do
-      local got = build["with"] and build["with"][k]
-      if tostring(got) ~= tostring(v) then
-        findings[#findings + 1] = "the build step sets " .. k .. " to " .. tostring(got) .. ", not " .. tostring(v)
-      end
-    end
-    if (setup_at and setup_at > build_at) or (cut_at and cut_at > build_at) then
-      findings[#findings + 1] = "the build step runs before setup or the cut"
-    end
-  end
-  local outputs = job.outputs or {}
-  for _, k in ipairs({ "version", "tag" }) do
-    if outputs[k] ~= "${{ steps.cut-patch.outputs." .. k .. " }}" then
-      findings[#findings + 1] = "the build job's `" .. k .. "` outputs aren't the cut step's"
-    end
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-ci-image"] = function(root)
-  local wf = build_workflow(root)
-  if not wf then return { "no .github/workflows/build.yaml" } end
-  local job = wf.jobs and wf.jobs.image
-  if not job then return { "build.yaml has no `image` job" } end
-  local findings = {}
-  local needs = needs_of(job)
-  if not (needs.build and needs.platforms) then
-    findings[#findings + 1] = "the image job needs build and platforms"
-  end
-  local step = step_uses(job, prefix("docker/build-push-action@"))
-  if not step then
-    findings[#findings + 1] = "the image job doesn't use docker/build-push-action"
-    return findings
-  end
-  local with = step["with"] or {}
-  if with.file ~= ".platform/docker/prd/Dockerfile" then
-    findings[#findings + 1] = "the image builds " .. tostring(with.file) .. ", not .platform/docker/prd/Dockerfile"
-  end
-  local outputs = tostring(with.outputs or "")
-  if not outputs:find("push-by-digest=true", 1, true) then
-    findings[#findings + 1] = "the image doesn't push by digest"
-  end
-  if not outputs:find("push=${{ " .. MAIN_ONLY .. " }}", 1, true) then
-    findings[#findings + 1] = "the image must push only on main (push=${{ " .. MAIN_ONLY .. " }})"
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-ci-publish"] = function(root)
-  local wf = build_workflow(root)
-  if not wf then return { "no .github/workflows/build.yaml" } end
-  local job = wf.jobs and wf.jobs.publish
-  if not job then return { "build.yaml has no `publish` job" } end
-  local findings = {}
-  if job["if"] ~= MAIN_ONLY then
-    findings[#findings + 1] = "the publish job must run only on main (if: " .. MAIN_ONLY .. ")"
-  end
-  local needs = needs_of(job)
-  if not (needs.build and needs.image) then findings[#findings + 1] = "the publish job needs build and image" end
-  local release = step_uses(job, prefix("ncipollo/release-action@"))
-  if not release then
-    findings[#findings + 1] = "the publish job creates no GitHub release"
-  else
-    local with = release["with"] or {}
-    if with.tag ~= "${{ needs.build.outputs.tag }}" then
-      findings[#findings + 1] = "the release isn't at the cut tag"
-    end
-    if not tostring(with.artifacts or ""):find("digest.txt", 1, true) then
-      findings[#findings + 1] = "the release doesn't carry digest.txt"
-    end
-  end
-  local dispatch = step_uses(job, exact("p6m-actions/platform-application-manifest-dispatch@v1"))
-  if not dispatch then
-    findings[#findings + 1] = "the publish job doesn't dispatch with p6m-actions/platform-application-manifest-dispatch@v1"
-  else
-    local with = dispatch["with"] or {}
-    if with.environment ~= "dev" then
-      findings[#findings + 1] = "the dispatch goes to " .. tostring(with.environment) .. ", not dev"
-    end
-    if not tostring(with.digest or ""):find("outputs%.digest") then
-      findings[#findings + 1] = "the dispatch doesn't carry the new digest"
-    end
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-ci-promote"] = function(root)
-  local wf = read_yaml(root .. "/.github/workflows/promote.yaml")
-  if not wf then return { "no .github/workflows/promote.yaml" } end
-  local findings = {}
-  local on = triggers(wf)
-  for event in pairs(on) do
-    if event ~= "workflow_dispatch" then
-      findings[#findings + 1] = "promote.yaml triggers on " .. tostring(event) .. "; it runs on workflow_dispatch only"
-    end
-  end
-  local inputs = (type(on.workflow_dispatch) == "table" and on.workflow_dispatch.inputs) or {}
-  if not on.workflow_dispatch then findings[#findings + 1] = "promote.yaml has no workflow_dispatch trigger" end
-  local env = inputs.environment
-  if table.concat((env and env.options) or {}, ",") ~= "stg,prd" then
-    findings[#findings + 1] = "promote.yaml's environment input must offer stg and prd"
-  end
-  if not inputs.tag then findings[#findings + 1] = "promote.yaml takes no release tag input" end
-  local found = false
-  for _, job in pairs(wf.jobs or {}) do
-    if step_uses(job, exact("p6m-actions/release-promote-to-environment@v1")) then found = true end
-  end
-  if not found then
-    findings[#findings + 1] = "promote.yaml doesn't use p6m-actions/release-promote-to-environment@v1"
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-deploy-loop-on-demand"] = function(root)
-  local wf = read_yaml(root .. "/.github/workflows/e2e.yaml")
-  if not wf then return { "no .github/workflows/e2e.yaml (the E2E Deploy Loop workflow)" } end
-  local findings = {}
-  local on = triggers(wf)
-  if not on.workflow_dispatch then
-    findings[#findings + 1] = "e2e.yaml doesn't run on workflow_dispatch"
-  else
-    local keep = type(on.workflow_dispatch) == "table" and on.workflow_dispatch.inputs
-      and on.workflow_dispatch.inputs.keep_resources
-    if not keep or keep.type ~= "boolean" then
-      findings[#findings + 1] = "e2e.yaml's workflow_dispatch has no boolean keep_resources input"
-    end
-  end
-  for _, event in ipairs({ "push", "pull_request" }) do
-    if on[event] ~= nil then findings[#findings + 1] = "e2e.yaml runs on " .. event .. "; it runs on demand only" end
-  end
-  local perms = wf.permissions
-  local only_read = type(perms) == "table" and perms.contents == "read"
-  for k in pairs(type(perms) == "table" and perms or {}) do
-    if k ~= "contents" then only_read = false end
-  end
-  if not only_read then findings[#findings + 1] = "e2e.yaml's token must be read-only (permissions: contents: read)" end
-  local run
-  for _, job in pairs(wf.jobs or {}) do
-    run = run or step_uses(job, exact(p6m.repo.RUN_ACTION))
-  end
-  if not run then
-    findings[#findings + 1] = "e2e.yaml doesn't run the suite with " .. p6m.repo.RUN_ACTION
-  elseif not (run["with"] and run["with"].profile == "e2e") then
-    findings[#findings + 1] = "e2e.yaml's run-action step must use profile: e2e"
-  end
-  local attests = false
-  for _, job in pairs(wf.jobs or {}) do
-    for _, step in ipairs(job.steps or {}) do
-      local cmd = tostring(step.run or "")
-      if cmd:find("prova attest", 1, true) and cmd:find("rest-deploy-loop-live", 1, true) then attests = true end
-    end
-  end
-  if not attests then
-    findings[#findings + 1] = "e2e.yaml never runs `prova attest " .. p6m.rest.LIVE_CLAIM .. "` after the loop"
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-deploy-loop-scheduled"] = function(root, _, language)
-  local day = deploy_weekday(language)
-  local wf = read_yaml(root .. "/.github/workflows/e2e.yaml")
-  if not wf then return { "no .github/workflows/e2e.yaml (the E2E Deploy Loop workflow)" } end
-  local findings = {}
-  local on = triggers(wf)
-  local crons = {}
-  for _, entry in ipairs(type(on.schedule) == "table" and on.schedule or {}) do
-    if type(entry) == "table" and entry.cron then crons[#crons + 1] = tostring(entry.cron) end
-  end
-  if #crons ~= 1 then
-    findings[#findings + 1] = "e2e.yaml must carry exactly one schedule cron, not " .. #crons
-  else
-    local minute, hour, dom, month, dow = crons[1]:match("^%s*(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s*$")
-    if tonumber(hour) ~= p6m.rest.DEPLOY_HOUR or not tonumber(minute) then
-      findings[#findings + 1] = "the loop runs at " .. tostring(hour) .. ":" .. tostring(minute)
-        .. " UTC, not about 06:00 UTC"
-    end
-    if dom ~= "*" or month ~= "*" or not dow or not CRON_DAYS[dow:lower()] and not tonumber(dow) then
-      findings[#findings + 1] = "the loop must run weekly on one day (cron `" .. crons[1] .. "`)"
-    else
-      local got = CRON_DAYS[dow:lower()] or tonumber(dow)
-      if got ~= day then
-        findings[#findings + 1] = "the loop runs on day " .. dow .. "; this language's night is "
-          .. WEEKDAY_NAMES[day] .. " (cron day " .. day .. ")"
-      end
-    end
-  end
-  local c = wf.concurrency
-  local group = type(c) == "table" and c.group or c
-  if group == nil then
-    findings[#findings + 1] = "e2e.yaml has no concurrency group"
-  elseif group ~= p6m.rest.DEPLOY_CONCURRENCY then
-    findings[#findings + 1] = "e2e.yaml's concurrency group is " .. tostring(group) .. ", not "
-      .. p6m.rest.DEPLOY_CONCURRENCY
-  end
-  if type(c) == "table" and c["cancel-in-progress"] == true then
-    findings[#findings + 1] = "cancel-in-progress must stay false: a cancelled loop skips its teardown"
-  end
-  return findings
-end
-
-p6m.rest.checks["rest-deploy-loop-suite"] = function(root)
-  local path = p6m.repo.manifest_path(root)
-  if not path then return { "no prova.toml" } end
-  local m = toml.decode(fs.read(path))
-  local findings = {}
-  local dep = m.dependencies and m.dependencies.deploy
-  if dep ~= p6m.rest.DEPLOY_PACKAGE then
-    findings[#findings + 1] = "prova.toml's `deploy` dependency is " .. tostring(dep) .. ", not "
-      .. p6m.rest.DEPLOY_PACKAGE
-  end
-  local e2e = m.profiles and m.profiles.e2e
-  if not e2e or table.concat(e2e.proofs or {}, ",") ~= "e2e" then
-    findings[#findings + 1] = "prova.toml has no e2e profile with proofs = [\"e2e\"]"
-  end
-  if not e2e or e2e.jobs ~= 1 then findings[#findings + 1] = "the e2e profile must run jobs = 1" end
-  local files = fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}
-  if #files == 0 then
-    findings[#findings + 1] = "no e2e/ suite"
-    return findings
-  end
-  local best
-  for _, f in ipairs(files) do
-    local src = fs.read(f)
-    if src:find('require%(%s*"deploy"%s*%)') then
-      if src:find("deploy%.flow%(") then
-        best = p6m.rest.DEPLOY_STEPS
-      else
-        local steps = {}
-        for key in src:gmatch('deploy%.step%(%s*[%w_]+%s*,%s*[%w_]+%s*,%s*"([%w_]+)"') do
-          steps[#steps + 1] = key
-        end
-        if not best or #steps > #best then best = steps end
-      end
-    end
-  end
-  if not best then
-    findings[#findings + 1] = "no e2e/ suite requires the deploy package"
-    return findings
-  end
-  local seen = {}
-  for _, k in ipairs(best) do seen[k] = true end
-  for _, k in ipairs(p6m.rest.DEPLOY_STEPS) do
-    if not seen[k] then findings[#findings + 1] = "the e2e suite never registers the " .. k .. " step" end
-  end
-  if #findings == 0 and table.concat(best, ",") ~= table.concat(p6m.rest.DEPLOY_STEPS, ",") then
-    findings[#findings + 1] = "the e2e suite registers the steps out of order: " .. table.concat(best, ", ")
-  end
-  return findings
-end
-
---- rest-deploy-loop-gated: the live claim's proof is the e2e flow, held back by the `deploy-loop`
---- switch. The default run can see it (so `prova attest` reports it GATED, not missing), only the
---- e2e profile throws the switch, and CI attests with `--gated=warn` so the gate stays visible
---- without failing the build.
-p6m.rest.checks["rest-deploy-loop-gated"] = function(root)
-  local path = p6m.repo.manifest_path(root)
-  if not path then return { "no prova.toml" } end
-  local m = toml.decode(fs.read(path))
-  local findings = {}
-  local default_sees_e2e = false
-  for _, p in ipairs((m.run and m.run.proofs) or {}) do
-    if p == "e2e" then default_sees_e2e = true end
-  end
-  if not default_sees_e2e then
-    findings[#findings + 1] = "the default proofs leave e2e/ out, so attest finds no proof for the live"
-      .. " claim; add \"e2e\" to [run] proofs (the switch keeps the loop from running)"
-  end
-  local e2e = m.profiles and m.profiles.e2e
-  local thrown = false
-  for _, sw in ipairs((e2e and e2e.switches) or {}) do
-    if sw == p6m.rest.DEPLOY_SWITCH then thrown = true end
-  end
-  if not thrown then
-    findings[#findings + 1] = "the e2e profile doesn't throw the switch: switches = [\"" .. p6m.rest.DEPLOY_SWITCH .. "\"]"
-  end
-  local flow_src
-  for _, f in ipairs(fs.exists(root .. "/e2e") and fs.glob(root, "e2e/**/*.lua") or {}) do
-    local src = fs.read(f)
-    if src:find('require%(%s*"deploy"%s*%)') then flow_src = src end
-  end
-  if not flow_src then
-    findings[#findings + 1] = "no e2e/ suite requires the deploy package"
-    return findings
-  end
-  if flow_src:find("deploy%.flow%(") then
-    findings[#findings + 1] = "the e2e suite uses deploy.flow, which can't carry the switch or covers;"
-      .. " register the steps on your own prova.flow"
-    return findings
-  end
-  local opts = flow_src:match("prova%.flow%(%s*[^,]+,%s*(%b{})")
-  if not opts then
-    findings[#findings + 1] = "the e2e suite registers no prova.flow with options"
-    return findings
-  end
-  local sw = opts:match('switch%s*=%s*"([^"]*)"')
-  if not sw then
-    findings[#findings + 1] = "the deploy-loop flow has no switch, so every run would start it"
-  elseif sw ~= p6m.rest.DEPLOY_SWITCH then
-    findings[#findings + 1] = "the deploy-loop flow sits behind switch " .. sw .. ", not " .. p6m.rest.DEPLOY_SWITCH
-  end
-  local covers = opts:match('covers%s*=%s*"([^"]*)"')
-  if covers ~= p6m.rest.LIVE_CLAIM then
-    findings[#findings + 1] = "the deploy-loop flow covers " .. tostring(covers) .. ", not " .. p6m.rest.LIVE_CLAIM
-  end
-  local gated_warn = false
-  for _, wf in ipairs(p6m.repo.workflows(root)) do
-    for _, job in pairs(wf.doc.jobs or {}) do
-      for _, step in ipairs(job.steps or {}) do
-        local cmd = tostring(step.run or "")
-        if cmd:find("prova attest", 1, true) and cmd:find("--gated=warn", 1, true) then gated_warn = true end
-      end
-    end
-  end
-  if not gated_warn then
-    findings[#findings + 1] = "no CI step runs `prova attest --gated=warn`, so the gated live claim is"
-      .. " either unchecked or fails the build"
-  end
-  return findings
 end
 
 -- ── The group ────────────────────────────────────────────────────────────────────────────────────
-
-local function rest_test(g, name, claim, fn)
-  g:test(name, { covers = REST_DOC .. claim }, function(t)
-    -- One assertion over the whole list, so a pass counts as one and a failure names every
-    -- finding at once.
-    t:expect(table.concat(fn(t), "\n"), "findings"):equals("")
-  end)
-end
 
 local API_TESTS = {
   { "rest-health", "readiness and liveness answer on the management port" },
@@ -3445,49 +3591,26 @@ local API_TESTS = {
 --- §1, API probes, against a booted sut (`p6m.sut`, transport "rest", persistence selected).
 function p6m.rest.api(g, sut_fixture)
   for _, c in ipairs(API_TESTS) do
-    rest_test(g, "REST: " .. c[2], c[1], function(t) return p6m.rest.probes[c[1]](t:use(sut_fixture)) end)
+    p6m.service.test(g, REST, "REST: " .. c[2], c[1]:sub(6),
+      function(t) return p6m.rest.probes[c[1]](t:use(sut_fixture)) end)
   end
 end
 
 --- §2, the runtime contract: the live sut, plus the rendered project's manifest and Dockerfile.
 function p6m.rest.runtime(g, sut_fixture, project_fixture, spec)
-  local function root(t) return t:use(project_fixture):dir(spec.project_dir).path end
-  rest_test(g, "REST: listens on SERVER_PORT and MANAGEMENT_PORT", "rest-ports-from-env",
+  p6m.service.test(g, REST, "REST: listens on SERVER_PORT and MANAGEMENT_PORT", "ports-from-env",
     function(t) return p6m.rest.probes["rest-ports-from-env"](t:use(sut_fixture)) end)
-  rest_test(g, "REST: the manifest injects the ports and structured logging", "rest-manifest-env",
-    function(t) return p6m.rest.checks["rest-manifest-env"](root(t), spec) end)
-  rest_test(g, "REST: the readiness probe targets the management port", "rest-readiness-probe",
-    function(t) return p6m.rest.checks["rest-readiness-probe"](root(t), spec) end)
-  rest_test(g, "REST: SIGTERM stops the service cleanly", "rest-graceful-shutdown",
-    function(t) return p6m.rest.graceful_stop(t, t:use(sut_fixture)) end)
+  p6m.service.runtime(g, REST, sut_fixture, project_fixture, spec)
 end
 
 --- §3, the rendered CI's shape.
 function p6m.rest.ci(g, project_fixture, spec, language)
-  local lang = p6m.rest.language(language)
-  local function root(t) return t:use(project_fixture):dir(spec.project_dir).path end
-  for _, c in ipairs({
-    { "rest-ci-build", "REST CI: the build job sets up, cuts on main, builds and tests" },
-    { "rest-ci-image", "REST CI: the image builds on every change and pushes only on main" },
-    { "rest-ci-publish", "REST CI: main releases the digest and dispatches it to dev" },
-    { "rest-ci-promote", "REST CI: promote moves a release to stg or prd on demand" },
-  }) do
-    rest_test(g, c[2], c[1], function(t) return p6m.rest.checks[c[1]](root(t), spec, lang) end)
-  end
+  p6m.service.ci(g, REST, project_fixture, spec, language)
 end
 
---- §4, the deploy loop, on the archetype repository at `root`. The live claim itself is covered by
---- the archetype's own e2e flow (behind the `deploy-loop` switch), not here.
+--- §4, the deploy loop, on the archetype repository at `root`.
 function p6m.rest.deploy_loop(g, root, language)
-  root = root or "."
-  for _, c in ipairs({
-    { "rest-deploy-loop-on-demand", "deploy loop: runs on demand, read-only, on the e2e profile, then attests" },
-    { "rest-deploy-loop-scheduled", "deploy loop: runs weekly on this language's night, in the shared group" },
-    { "rest-deploy-loop-suite", "deploy loop: the e2e suite registers every step in order" },
-    { "rest-deploy-loop-gated", "deploy loop: the live flow is gated by its switch and attested with --gated=warn" },
-  }) do
-    rest_test(g, c[2], c[1], function() return p6m.rest.checks[c[1]](root, nil, language) end)
-  end
+  p6m.service.deploy_loop(g, REST, root, language)
 end
 
 --- The whole REST contract in one call.
