@@ -2033,7 +2033,7 @@ end
 
 p6m.standards = {}
 
--- ── R1–R9: the repository standard (YP6M-5205 / YP6M-5206) ──────────────────────────────────────
+-- ── R1–R12: the repository standard (YP6M-5205 / YP6M-5206, YP6M-5241) ──────────────────────────
 --
 -- What every archetype, CI library, resource library and p6m action REPOSITORY carries, whatever
 -- it renders (docs/standards.md §2c). Each rule is a pure function of a checked-out tree that
@@ -2237,13 +2237,231 @@ p6m.repo.rules["archetect-3"] = function(root)
   return {}
 end
 
+-- ── R10–R12: repository hygiene (YP6M-5241) ─────────────────────────────────────────────────────
+
+-- Directories no rule reads: VCS stores, prova's own state, and build or dependency output.
+local SKIP_DIRS = { ".git", ".jj", ".prova", "node_modules", "target", "vendor", ".venv" }
+
+--- Every file under `root` matching `pattern` (an fs.glob pattern), outside SKIP_DIRS, sorted.
+function p6m.repo.files(root, pattern)
+  local out = {}
+  for _, path in ipairs(fs.glob(root, pattern)) do
+    local rel = path:sub(#root + 2)
+    local skip = false
+    for _, d in ipairs(SKIP_DIRS) do
+      if rel == d or rel:sub(1, #d + 1) == d .. "/" or rel:find("/" .. d .. "/", 1, true) then
+        skip = true
+        break
+      end
+    end
+    if not skip then out[#out + 1] = path end
+  end
+  table.sort(out)
+  return out
+end
+
+local function line_of(text, at)
+  local n = 1
+  for _ in text:sub(1, at):gmatch("\n") do n = n + 1 end
+  return n
+end
+
+--- A ref that floats: a major tag `vN`, or a deliberate minor hold `vN.M`.
+function p6m.repo.floats(ref)
+  ref = tostring(ref or "")
+  return ref:match("^v%d+$") ~= nil or ref:match("^v%d+%.%d+$") ~= nil
+end
+
+-- R10: what a doc says about the retired branch. Lowercased text; each pattern names one way a
+-- doc points at `dev` — rendering from it, pinning it, linking its tree, or describing it.
+local DEV_DOC_PATTERNS = {
+  { "#dev%f[^%w_%-]", "renders or links `#dev`" },
+  { "@dev%f[^%w_%-%.]", "pins `@dev`" },
+  { "/tree/dev%f[^%w_%-]", "links the dev tree" },
+  { "/blob/dev%f[^%w_%-]", "links a file on dev" },
+  { "ref=dev%f[^%w_%-]", "asks for ref=dev" },
+  -- A frontier of [%w_`-]: `vX-dev` (repository-release's maintenance branches) isn't `dev`.
+  { "%f[%w_`%-]`?dev`?%s+branch", "describes the dev branch" },
+  { "branch%s+`?dev%f[^%w_%-]", "describes the dev branch" },
+}
+
+--- R10: no README or doc points at the retired `dev` branch (YP6M-4859); R7 holds the triggers.
+p6m.repo.rules["no-dev-docs"] = function(root)
+  local findings = {}
+  for _, path in ipairs(p6m.repo.files(root, "**/*.md")) do
+    local text = fs.read(path):lower()
+    for _, p in ipairs(DEV_DOC_PATTERNS) do
+      local at = text:find(p[1])
+      if at then
+        findings[#findings + 1] = path:sub(#root + 2) .. ":" .. line_of(text, at) .. " " .. p[2]
+          .. "; point it at main and the release tag (`#v1`)"
+      end
+    end
+  end
+  return findings
+end
+
+--- The p6m-archetypes repos a YAML text sources, as (line, "p6m-archetypes/<repo>", ref or nil).
+--- A source is a whole value, `key: URL` or `- URL`, quoted or not, whose URL names the repo over
+--- HTTPS or SSH and either ends in `.git` or carries a `#ref`: `source: <url>` in a catalog and the
+--- short form `org-prompts: <url>` alike. A link that goes past the repo (`/tree/main`), a bare
+--- `home:` link to the repo's page, and a commented-out line source nothing.
+function p6m.repo.sources(text)
+  local found, n = {}, 0
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    n = n + 1
+    do -- A commented-out line fails the whole-value shape below, so it sources nothing.
+      local prefix, lib, frag = line:match("^(%s*[^%s]*%s*[\"']?)https?://github%.com/(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)[\"']?%s*$")
+      if not lib then
+        prefix, lib, frag = line:match("^(%s*[^%s]*%s*[\"']?)git@github%.com:(p6m%-archetypes/[%w%._%-]+)([^%s\"']*)[\"']?%s*$")
+      end
+      local is_value = prefix and (prefix:match("^%s*[%w_%-%.]+:%s*[\"']?$") or prefix:match("^%s*%-%s*[\"']?$"))
+      if is_value and (frag:sub(1, 1) == "#" or (frag == "" and lib:match("%.git$"))) then
+        found[#found + 1] = { n, lib, frag:match("^#(.+)$") }
+      end
+    end
+  end
+  local i = 0
+  return function()
+    i = i + 1
+    if found[i] then return found[i][1], found[i][2], found[i][3] end
+  end
+end
+
+--- R11: p6m refs float on a major tag — every p6m action a workflow, template or composite action
+--- uses, every p6m-archetypes library or archetype a catalog sources, and every Prova package
+--- the manifest pins. `vN.M` is a deliberate hold and passes; a full version, a SHA, a branch or
+--- no ref at all is refused. Third-party actions are outside the rule (R6 holds checkout).
+p6m.repo.rules["floating-majors"] = function(root)
+  local findings = {}
+  local function refuse(where, what, ref)
+    findings[#findings + 1] = where .. " " .. what .. (ref and (" on `" .. ref .. "`") or " with no ref")
+      .. "; float it on a major tag (`v1`), or hold a minor (`v1.4`)"
+  end
+  -- Read as text, not YAML: rendered templates carry `{{ }}` and don't parse.
+  local yamls = p6m.repo.files(root, "**/*.yaml")
+  for _, p in ipairs(p6m.repo.files(root, "**/*.yml")) do yamls[#yamls + 1] = p end
+  for _, path in ipairs(yamls) do
+    local text, rel = fs.read(path), path:sub(#root + 2)
+    for at, action, ref in text:gmatch("()uses:%s*[\"']?(p6m%-actions/[%w%._%-/]+)@([^%s\"'#]+)") do
+      if not p6m.repo.floats(ref) then refuse(rel .. ":" .. line_of(text, at), "uses " .. action, ref) end
+    end
+    for n, lib, ref in p6m.repo.sources(text) do
+      if not p6m.repo.floats(ref) then refuse(rel .. ":" .. n, "sources " .. lib, ref) end
+    end
+  end
+  local manifest = p6m.repo.manifest_path(root)
+  if manifest then
+    local deps = toml.decode(fs.read(manifest)).dependencies or {}
+    local names = {}
+    for name in pairs(deps) do names[#names + 1] = name end
+    table.sort(names)
+    for _, name in ipairs(names) do
+      local dep, where = deps[name], manifest:sub(#root + 2)
+      if type(dep) == "string" then
+        local ref = dep:match("@([^@/]+)$")
+        local remote = ref or dep:find("://", 1, true) or dep:match("^[%w%-_]+/[%w%-_%.]+$")
+        if remote and not p6m.repo.floats(ref) then refuse(where, "pins package " .. name, ref) end
+      elseif type(dep) == "table" and dep.git then
+        local ref = dep.tag or dep.branch or dep.rev
+        if dep.branch or dep.rev or not p6m.repo.floats(dep.tag) then
+          refuse(where, "pins package " .. name, ref)
+        end
+      end
+    end
+  end
+  return findings
+end
+
+--- The `.gitignore` spellings that cover the root `.luarc.json`, read as prova itself reads them
+--- (prova-cli `luarc_already_ignored`): an entry, not a comment, and not re-included by a later
+--- negation.
+function p6m.repo.ignores_luarc(dir)
+  local path = dir .. "/.gitignore"
+  if not fs.exists(path) then return false end
+  local ignored = false
+  for line in (fs.read(path) .. "\n"):gmatch("([^\n]*)\n") do
+    line = line:match("^%s*(.-)%s*$")
+    if line == ".luarc.json" or line == "/.luarc.json" then
+      ignored = true
+    elseif line == "!.luarc.json" or line == "!/.luarc.json" then
+      ignored = false
+    end
+  end
+  return ignored
+end
+
+--- R12: editor state is never tracked. `prova ide setup` regenerates `.luarc.json` with absolute,
+--- machine-local paths, so the repo ignores `/.luarc.json`, and — where the tree is a git checkout —
+--- doesn't track one (an ignore entry added after the commit leaves it tracked). `.prova/var/`
+--- writes its own `.gitignore`, so it needs no entry.
+p6m.repo.rules["editor-state-untracked"] = function(root)
+  local findings = {}
+  if not p6m.repo.ignores_luarc(root) then
+    findings[#findings + 1] = ".gitignore doesn't ignore `/.luarc.json`; add it — `prova ide setup`"
+      .. " writes machine-local paths there"
+  end
+  if fs.exists(root .. "/.git") then
+    local r = shell.run("git ls-files -- .luarc.json", { cwd = root })
+    if r.code ~= 0 then
+      -- Unknown is not untracked: a broken checkout is said, never passed.
+      findings[#findings + 1] = "couldn't ask git whether .luarc.json is tracked (git ls-files exit "
+        .. tostring(r.code) .. "); repair the checkout and run again"
+    elseif r.stdout:find("%.luarc%.json") then
+      findings[#findings + 1] = ".luarc.json is tracked; delete it from the repo (it is regenerated)"
+    end
+  end
+  return findings
+end
+
+--- The render half of R12, for an archetype that renders Prova files (a `.prova/` directory or a
+--- root `prova.toml`): the render carries a `.gitignore` that ignores `/.luarc.json`, and ships no
+--- `.luarc.json` of its own. A render with no Prova files owes nothing. Findings, as the rules give.
+function p6m.repo.render_findings(dir)
+  if not (fs.exists(dir .. "/.prova") or fs.exists(dir .. "/prova.toml")) then return {} end
+  local findings = {}
+  if not p6m.repo.ignores_luarc(dir) then
+    findings[#findings + 1] = "the render holds Prova files but its .gitignore doesn't ignore `/.luarc.json`"
+      .. " (`.prova/var/` self-ignores and needs no entry)"
+  end
+  if fs.exists(dir .. "/.luarc.json") then
+    findings[#findings + 1] = "the render ships a .luarc.json; it holds machine-local paths, render none"
+  end
+  return findings
+end
+
+--- R12 as a test on an archetype's render: call it in a group with the render fixture (a path or
+--- a rendered tree) and, where the project sits below the destination, its `project_dir`.
+---@param opts { project_dir: string?, covers: string? }?
+function p6m.standards.render_ignores_editor_state(g, project_fixture, opts)
+  opts = opts or {}
+  g:test("the render ignores the editor state Prova writes", {
+    covers = opts.covers,
+    proves = not opts.covers and "docs/standards.md §2c, render-ignores-editor-state" or nil,
+  }, function(t)
+    local r = t:use(project_fixture)
+    local dir
+    if type(r) == "string" then
+      dir = opts.project_dir and (r .. "/" .. opts.project_dir) or r
+    else
+      dir = opts.project_dir and r:dir(opts.project_dir).path or r.path
+    end
+    t:expect_all(function()
+      for _, f in ipairs(p6m.repo.render_findings(dir)) do t:expect(f, "finding"):is_nil() end
+    end)
+  end)
+end
+
 p6m.repo.APPLIES = {
   archetype = { "prova-floats", "prova-floor", "claims-declared", "claims-held-in-ci",
-    "one-release-path", "checkout-major", "no-dev-trigger", "pin-heeded", "archetect-3" },
+    "one-release-path", "checkout-major", "no-dev-trigger", "pin-heeded", "archetect-3",
+    "no-dev-docs", "floating-majors", "editor-state-untracked" },
   library = { "prova-floats", "prova-floor", "claims-declared", "claims-held-in-ci",
-    "one-release-path", "checkout-major", "no-dev-trigger" },
+    "one-release-path", "checkout-major", "no-dev-trigger",
+    "no-dev-docs", "floating-majors", "editor-state-untracked" },
   action = { "prova-floats", "prova-floor", "claims-declared", "claims-held-in-ci",
-    "one-release-path", "checkout-major", "no-dev-trigger" },
+    "one-release-path", "checkout-major", "no-dev-trigger",
+    "no-dev-docs", "floating-majors", "editor-state-untracked" },
 }
 
 --- Every finding for a repo of `kind`, as { rule = <id>, finding = <text> }.
@@ -2256,7 +2474,7 @@ function p6m.repo.check(root, kind)
   return out
 end
 
---- §2c as tests: one per rule that applies to `kind`, each covering its claim in this package's
+--- §2c as tests (R1–R12): one per rule that applies to `kind`, each covering its claim in this package's
 --- docs/standards.md, so `prova attest` upstream can ask whether the repo met it.
 ---@param opts { root: string?, kind: "archetype"|"library"|"action" }
 function p6m.standards.repository(g, opts)

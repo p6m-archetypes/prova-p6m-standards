@@ -21,8 +21,8 @@ in the matrix below).
 > This is not a hypothetical failure mode. On 2026-07-27 this table's CI row was read as current and
 > produced two wrong conclusions in a row: that java and rust still needed CD work (both had been
 > converged for days), which led to a duplicate of a fix that had already merged weeks earlier. A
-> stale local checkout independently reproduced the same wrong answer. **Verify against the org's
-> `dev` branch, or against a suite run — never against this table or a working copy.**
+> stale local checkout independently reproduced the same wrong answer. **Verify against each repo's
+> `main` and its release tag, or against a suite run — never against this table or a working copy.**
 
 Re-checked 2026-07-27 (`✅` verified resolved, `⚠️` partly resolved, `❔` not re-verified since the
 survey — the live suites are the authority for these):
@@ -328,8 +328,8 @@ tag-driven where every other ecosystem's rewrites a manifest field).
 `YP6M-3071/align-build-workflow-with-docker-release`, rust during the S10 work. The §1 survey line
 saying otherwise is dated 2026-07-22 and simply predates both. Flagging that explicitly because it
 is a trap: that row still reads "golang/java/rust build only", and a local checkout that predates
-those merges reproduces the same wrong conclusion. **Check the org's `dev`, not §1 and not a working
-copy**, before deciding this work is outstanding.
+those merges reproduces the same wrong conclusion. **Check each repo's `main`, not §1 and not a
+working copy**, before deciding this work is outstanding.
 
 ### S10 — CI parity (DRAFT 2026-07-23)
 **Every command the rendered project's own CI invokes must succeed on a fresh clone with only
@@ -350,9 +350,9 @@ dependencies, not the command path.
 
 Scope note: S10 proves the *always-run* command path (lint/test/build from a clean checkout).
 The main-branch-only path (docker publish, cut-tag, manifest dispatch, real org secrets/vars,
-`p6m-actions` internals) is deliberately out of scope — that is the e2e harness's tier
-(`p6m-archetypes/archetype-e2e-tests`), which renders into a real org and watches the real
-workflow. The two tiers meet at this seam and must not duplicate each other.
+`p6m-actions` internals) is deliberately out of scope — that is the deploy loop's tier
+(`p6m-archetypes/prova-p6m-deploy-loop`), which renders into a real org and watches the real
+workflow. (It replaced `archetype-e2e-tests`, archived 2026-12-30.) The two tiers meet at this seam and must not duplicate each other.
 
 ## 2b. The retrofit overlay archetypes — E1–E8 (2026-07-27; E8 2026-11-09)
 
@@ -580,7 +580,7 @@ Both are held only for overlays that call `container_build`. An overlay that has
 yet rides the floating `v1` tag, and an unconditional E7 check would turn it red on the release
 that added it.
 
-## 2c. The repository standard — R1–R9 (YP6M-5206, 2026-12-29)
+## 2c. The repository standard — R1–R12 (YP6M-5206, 2026-12-29; YP6M-5241, 2026-12-30)
 
 §2 and §2b hold what an archetype **renders**. This section holds what every **repository** in the
 ecosystem carries, whatever it renders: the service archetypes, the `*-ci-library` and
@@ -612,6 +612,19 @@ A repository adopts the bar with one call, `p6m.standards.repository(g, { kind =
 | R7 | `no-dev-trigger` | all | No workflow triggers on `dev`. The branch is retired (YP6M-4859). |
 | R8 | `pin-heeded` | archetypes | `[profiles.ci] heed = ["p6m-pin"]`, so CI fails on a branch-pinned standards plugin instead of only reminding. |
 | R9 | `archetect-3` | archetypes | `archetype.yaml` requires Archetect 3. Archetect reads a bare `"3.4.3"` as `^3.4.3`, so that form passes. |
+| R10 | `no-dev-docs` | all | No README or doc points at the `dev` branch: none describes it, renders from `#dev`, pins `@dev` or links its tree. Docs point at `main` and the release tag (`#v1`). R7 holds the triggers. |
+| R11 | `floating-majors` | all | Every p6m ref floats on a major tag (`vN`): each `uses:` of a `p6m-actions` action (workflows, rendered templates, composite actions), each `github.com/p6m-archetypes/...` library or archetype a catalog sources, and each Prova package in `[dependencies]`. A minor (`vN.M`) is a deliberate hold and passes; a full version, a SHA, a branch or no ref is refused. Path dependencies and third-party actions (`actions/*`, `docker/*`) are outside it. |
+| R12 | `editor-state-untracked` | all | `.luarc.json` is never tracked, and `.gitignore` ignores `/.luarc.json` (or `.luarc.json`), as `prova init project` writes it. `prova ide setup` regenerates the file with machine-local absolute paths. `.prova/var/` writes its own `.gitignore`, so it needs no entry. |
+
+R10–R12 come from the decisions of 2026-12-30 (YP6M-5241): no dev branches, floating majors everywhere,
+and editor state never tracked. The release half of "floating majors" (every releasable repo cuts
+`vN.M.P`, `vN.M` and `vN` through `p6m-actions/repository-release@v1`) is R5 as it stands.
+
+<!-- claim: render-ignores-editor-state -->
+An archetype that renders Prova files (a `.prova/` directory or a root `prova.toml`) also renders a
+`.gitignore` that ignores `/.luarc.json`, and renders no `.luarc.json`. Its render proofs check this
+with `p6m.standards.render_ignores_editor_state(g, render_fixture, { project_dir = ... })`. A render
+with no Prova files owes nothing, and `.prova/var/` needs no entry because it ignores itself.
 
 The values that move (`p6m.repo.CHECKOUT`, `p6m.repo.PROVA_FLOOR`, `p6m.repo.RELEASE`) are named once,
 in `init.lua`. Changing one is a release of this package that every adopting repo picks up on its
@@ -679,8 +692,10 @@ prova.group("rust-empty overlay: the archetype itself", function(g)
   p6m.empty.standards.archetype(g, overlay)            -- E2, E7: properties of the repo
 end)
 ```
-- `p6m.standards.repository(g, { kind })` — §2c, the repository standard (R1–R9). `p6m.repo.check(root,
+- `p6m.standards.repository(g, { kind })` — §2c, the repository standard (R1–R12). `p6m.repo.check(root,
   kind)` answers the same findings as data, for a sweep across the fleet.
+- `p6m.standards.render_ignores_editor_state(g, render_fixture, { project_dir })` — §2c, R12's render
+  half. `p6m.repo.render_findings(dir)` answers the same findings as data.
 - **Cross-language meta-proof (this repo's own suite):** render *N languages* of the same
   transport with the same answers and diff the reflected API surfaces against each other — the
   literal "indistinguishable" proof, held here so it can't drift per-repo.
