@@ -21,8 +21,8 @@ in the matrix below).
 > This is not a hypothetical failure mode. On 2026-07-27 this table's CI row was read as current and
 > produced two wrong conclusions in a row: that java and rust still needed CD work (both had been
 > converged for days), which led to a duplicate of a fix that had already merged weeks earlier. A
-> stale local checkout independently reproduced the same wrong answer. **Verify against the org's
-> `dev` branch, or against a suite run — never against this table or a working copy.**
+> stale local checkout independently reproduced the same wrong answer. **Verify against each repo's
+> `main` and its release tag, or against a suite run — never against this table or a working copy.**
 
 Re-checked 2026-07-27 (`✅` verified resolved, `⚠️` partly resolved, `❔` not re-verified since the
 survey — the live suites are the authority for these):
