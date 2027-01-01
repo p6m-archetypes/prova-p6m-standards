@@ -274,7 +274,8 @@ function p6m.pin_reminder(opts) end
 
 -- p6m.service — the transport-neutral half of every transport contract (YP6M-5209). The rules
 -- that read the manifest, Dockerfile, workflows, deploy loop or management port, implemented once
--- and called by each transport's group with its descriptor.
+-- and called by p6m.rest and p6m.grpc with their descriptor. docs/design/transports/grpc.md,
+-- "The shared boundary".
 
 ---@class p6m.Transport
 ---@field name string            # claim prefix: "rest" | "grpc"
@@ -386,5 +387,50 @@ function p6m.rest.deploy_loop(g, root, language) end
 --- The whole REST contract in one call.
 ---@param o { language: string|p6m.RestLanguage, spec: table, sut: any, project: any, root: string? }
 function p6m.rest.contract(g, o) end
+
+-- p6m.grpc — the gRPC transport contract (docs/design/transports/grpc.md, YP6M-5209). Its own
+-- rpc, health and reflection probes, plus p6m.service under the gRPC descriptor.
+
+p6m.grpc = {}
+---@type table<string, p6m.RestLanguage>
+p6m.grpc.LANGUAGES = {}
+---@type string[]
+p6m.grpc.DEPLOY_STEPS = {}
+---@type string
+p6m.grpc.DEPLOY_PACKAGE = ""
+---@type table<string, integer>
+p6m.grpc.DEPLOY_WEEKDAYS = {}
+---@type integer
+p6m.grpc.DEPLOY_HOUR = 8
+---@type string
+p6m.grpc.DEPLOY_CONCURRENCY = "e2e-deploy-loop"
+---@type string
+p6m.grpc.DEPLOY_SWITCH = "deploy-loop"
+---@type string
+p6m.grpc.LIVE_CLAIM = ""
+--- Live probes by claim id: `(sut) -> findings`. The sut needs `id`, `api` (a grpc.client),
+--- `service_url` ("host:port") and `management` (an http client).
+---@type table<string, fun(sut: table): string[]>
+p6m.grpc.probes = {}
+--- Hermetic checks by claim id: `(root, spec?, language?) -> findings`.
+---@type table<string, fun(root: string, spec: table?, language: any?): string[]>
+p6m.grpc.checks = {}
+---@param language string|p6m.RestLanguage
+---@return p6m.RestLanguage
+function p6m.grpc.language(language) end
+---@return string[] findings
+function p6m.grpc.graceful_stop(t, sut) end
+function p6m.grpc.deploy_loop_live(t) end
+--- §1 API probes against a booted gRPC sut (persistence selected).
+function p6m.grpc.api(g, sut_fixture) end
+--- §2 runtime contract.
+function p6m.grpc.runtime(g, sut_fixture, project_fixture, spec) end
+--- §3 the rendered CI's shape.
+function p6m.grpc.ci(g, project_fixture, spec, language) end
+--- §4 the deploy loop, on the archetype repository.
+function p6m.grpc.deploy_loop(g, root, language) end
+--- The whole gRPC contract in one call.
+---@param o { language: string|p6m.RestLanguage, spec: table, sut: any, project: any, root: string? }
+function p6m.grpc.contract(g, o) end
 
 return p6m

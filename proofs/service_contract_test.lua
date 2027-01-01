@@ -1,9 +1,12 @@
 -- Self-test for the shared boundary (YP6M-5209): the transport-neutral rules live once, in
--- `p6m.service`, and each transport's group calls them. What is proven here: REST stays as it
--- was. `p6m.rest.contract` registers the same 19 tests, with the same names and the same claim ids, as
--- before the extraction, and every `p6m.rest.*` name an adopting archetype uses still answers
--- (dotnet-rest-service-archetype calls `contract`, `api` and `runtime`). The per-rule behaviour is
--- proven by proofs/rest_contract_test.lua, unchanged.
+-- `p6m.service`, and both transport groups call them. Two things are proven here.
+--
+--   * REST stays as it was. `p6m.rest.contract` registers the same 19 tests, with the same names
+--     and the same claim ids, as before the extraction, and every `p6m.rest.*` name an adopting
+--     archetype uses still answers (dotnet-rest-service-archetype calls `contract`, `api` and
+--     `runtime`). The per-rule behaviour is proven by proofs/rest_contract_test.lua, unchanged.
+--   * gRPC registers the claims docs/design/transports/grpc.md states, through the same shared
+--     groups: the neutral tests are the same functions, under the gRPC prefix and doc.
 local p6m = require("p6m")
 
 -- A stand-in for a prova group that records what would be registered, without running it.
@@ -106,10 +109,42 @@ prova.describe("the shared boundary: REST is unchanged", function()
   end)
 end)
 
-prova.test("an unknown transport is refused by name", {
-  falsified_by = function(t) for_this_test(t, p6m.service.TRANSPORTS, "soap", { name = "soap" }) end,
-}, function(t)
-  local ok, err = pcall(p6m.service.transport, "soap")
-  t:expect(ok):is_false()
-  t:expect(tostring(err)):contains("soap")
+local GRPC_DOC = "docs/design/transports/grpc.md#"
+
+-- What p6m.grpc.contract registers: its own API probes, then the shared groups under its prefix.
+local GRPC_CLAIMS = {
+  "grpc-health", "grpc-reflection", "grpc-create", "grpc-read", "grpc-list", "grpc-update", "grpc-delete",
+  "grpc-not-found",
+  "grpc-ports-from-env", "grpc-manifest-env", "grpc-readiness-probe", "grpc-graceful-shutdown",
+  "grpc-ci-build", "grpc-ci-image", "grpc-ci-publish", "grpc-ci-promote",
+  "grpc-deploy-loop-on-demand", "grpc-deploy-loop-scheduled", "grpc-deploy-loop-suite", "grpc-deploy-loop-gated",
+}
+
+prova.describe("the shared boundary: gRPC runs the same shared groups", function()
+  prova.test("p6m.grpc.contract registers one test per hermetic-or-live claim, in the gRPC doc", function(t)
+    local r = recorder()
+    local gspec = p6m.spec{ language = "dotnet", shape = "full", transport = "grpc",
+      project = "example-service", entity = "example", solution = "acme-platform" }
+    p6m.grpc.contract(r, { language = "dotnet", spec = gspec, sut = {}, project = {}, root = "." })
+    local got = {}
+    for _, x in ipairs(r.tests) do got[#got + 1] = x.covers end
+    local want = {}
+    for _, c in ipairs(GRPC_CLAIMS) do want[#want + 1] = GRPC_DOC .. c end
+    t:expect(table.concat(got, "\n")):equals(table.concat(want, "\n"))
+  end)
+
+  prova.test("gRPC shares the language rows and the deploy-loop tables", function(t)
+    t:expect(rawequal(p6m.grpc.LANGUAGES, p6m.service.LANGUAGES)):is_true()
+    t:expect(rawequal(p6m.grpc.DEPLOY_STEPS, p6m.service.DEPLOY_STEPS)):is_true()
+    t:expect(rawequal(p6m.grpc.DEPLOY_WEEKDAYS, p6m.service.DEPLOY_WEEKDAYS)):is_true()
+    t:expect(p6m.grpc.LIVE_CLAIM):equals("p6m:docs/design/transports/grpc.md#grpc-deploy-loop-live")
+  end)
+
+  prova.test("an unknown transport is refused by name", {
+    falsified_by = function(t) for_this_test(t, p6m.service.TRANSPORTS, "soap", { name = "soap" }) end,
+  }, function(t)
+    local ok, err = pcall(p6m.service.transport, "soap")
+    t:expect(ok):is_false()
+    t:expect(tostring(err)):contains("soap")
+  end)
 end)

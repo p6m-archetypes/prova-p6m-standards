@@ -2690,8 +2690,8 @@ end
 -- the rendered CI's shape and the deploy loop hold the same way for a REST service and a gRPC one.
 -- They are implemented once, here, and each transport's group calls them with its descriptor (its
 -- claim prefix, its doc, the env var that carries its service port). The API probes, and any
--- runtime fact only one transport has, stay in that transport's own module (`p6m.rest`, and
--- `p6m.grpc` next).
+-- runtime fact only one transport has, stay in that transport's own module (`p6m.rest`,
+-- `p6m.grpc`). docs/design/transports/grpc.md ("The shared boundary") states the split.
 --
 -- Each rule is a function answering a list of findings (strings naming what is wrong), so this
 -- package's own suite can drive it against fakes and an archetype's suite against its real render.
@@ -2701,11 +2701,13 @@ p6m.service = {}
 --- The transports that run a contract. `name` prefixes every claim id (`rest-ci-build`), `doc` is
 --- where the claims live, `port_env` is the variable the manifest injects for the service port,
 --- `port_protocol` (when set) is the protocol the manifest must publish the service port with, and
---- `deploy_hour` is the UTC hour the weekly deploy loop starts. REST leaves `port_protocol` unset,
---- as its group never checked it.
+--- `deploy_hour` is the UTC hour the weekly deploy loop starts (docs/design/transports/grpc.md,
+--- "Open questions"). REST leaves `port_protocol` unset, as its group never checked it.
 p6m.service.TRANSPORTS = {
   rest = { name = "rest", label = "REST", doc = "docs/design/transports/rest.md", port_env = "SERVER_PORT",
     deploy_hour = 6 },
+  grpc = { name = "grpc", label = "gRPC", doc = "docs/design/transports/grpc.md", port_env = "GRPC_PORT",
+    port_protocol = "grpc", deploy_hour = 8 },
 }
 
 --- A transport's descriptor: a key of `p6m.service.TRANSPORTS`, or a descriptor passed through.
@@ -3622,6 +3624,302 @@ function p6m.rest.contract(g, o)
   p6m.rest.runtime(g, o.sut, o.project, o.spec)
   p6m.rest.ci(g, o.project, o.spec, lang)
   p6m.rest.deploy_loop(g, o.root or ".", lang)
+end
+
+-- ── The gRPC transport contract (YP6M-5209) ─────────────────────────────────────────────────────
+--
+-- The REST contract for gRPC. The claims are docs/design/transports/grpc.md. Only what has to
+-- speak gRPC is here: the rpc probes, grpc.health.v1, reflection and the GRPC_PORT half of
+-- ports-from-env. Everything else is `p6m.service`, called with the gRPC descriptor.
+--
+-- The probes drive the service with Prova's `grpc` driver, which learns the schema from the
+-- server by reflection: no `.proto` in the proof, no generated code. That is also why
+-- `grpc-reflection` has to hold for the rest to be provable.
+
+p6m.grpc = {}
+
+local GRPC = p6m.service.TRANSPORTS.grpc
+
+p6m.grpc.LANGUAGES = p6m.service.LANGUAGES
+p6m.grpc.DEPLOY_STEPS = p6m.service.DEPLOY_STEPS
+p6m.grpc.DEPLOY_PACKAGE = p6m.service.DEPLOY_PACKAGE
+p6m.grpc.DEPLOY_WEEKDAYS = p6m.service.DEPLOY_WEEKDAYS
+p6m.grpc.DEPLOY_HOUR = GRPC.deploy_hour
+p6m.grpc.DEPLOY_CONCURRENCY = p6m.service.DEPLOY_CONCURRENCY
+p6m.grpc.DEPLOY_SWITCH = p6m.service.DEPLOY_SWITCH
+p6m.grpc.LIVE_CLAIM = p6m.service.live_claim(GRPC)
+p6m.grpc.language = p6m.service.language
+p6m.grpc.graceful_stop = p6m.service.graceful_stop
+p6m.grpc.deploy_loop_live = p6m.service.deploy_loop_live
+
+local HEALTH_CHECK = "grpc.health.v1.Health/Check"
+
+-- A raised error's message, without the traceback Prova appends.
+local function first_line(err) return (tostring(err):match("^[^\n]*")) end
+
+-- One rpc, never raising: a method the server's reflection doesn't describe (or a port that
+-- isn't a gRPC server at all) comes back as a non-OK status named `Unresolved`, so a probe
+-- reports it as a finding instead of erroring out of the test.
+local function rpc(client, method, request)
+  local ok, st = pcall(function() return client:call_status(method, request or {}) end)
+  if ok then return st end
+  return { ok = false, code = "Unresolved", message = first_line(st) }
+end
+
+local function status_text(st)
+  return tostring(st.code) .. (st.message and st.message ~= "" and (" (" .. tostring(st.message) .. ")") or "")
+end
+
+local function surface(sut)
+  local s = p6m.api.grpc_surface(sut.id)
+  local rpcs = {}
+  for _, name in ipairs(s.rpcs) do rpcs[#rpcs + 1] = s.full_service .. "/" .. name end
+  -- Create, Get, List, Update, Delete, in S2's order.
+  return s, { create = rpcs[1], get = rpcs[2], list = rpcs[3], update = rpcs[4], delete = rpcs[5] }
+end
+
+local function short(method) return method:match("/(.+)$") or method end
+
+-- Create one entity; answers (entity, findings-so-far).
+local function grpc_create(sut, name, findings)
+  local _, m = surface(sut)
+  local st = rpc(sut.api, m.create, { display_name = name })
+  if not st.ok then
+    findings[#findings + 1] = short(m.create) .. " answered " .. status_text(st) .. ", not OK"
+    return nil
+  end
+  local e = st.response
+  if type(e) ~= "table" or e.id == nil or tostring(e.id) == "" then
+    findings[#findings + 1] = short(m.create) .. " answered no `id` on the entity (is it wrapped?)"
+    return nil
+  end
+  if e.display_name ~= name then
+    findings[#findings + 1] = short(m.create) .. " echoed display_name " .. tostring(e.display_name)
+      .. ", not " .. name
+  end
+  return e
+end
+
+local function random_uuid()
+  local hex = "0123456789abcdef"
+  local function h(n)
+    local out = {}
+    for i = 1, n do
+      local k = math.random(1, 16)
+      out[i] = hex:sub(k, k)
+    end
+    return table.concat(out)
+  end
+  return h(8) .. "-" .. h(4) .. "-4" .. h(3) .. "-8" .. h(3) .. "-" .. h(12)
+end
+
+p6m.grpc.probes = {}
+
+p6m.grpc.probes["grpc-health"] = function(sut)
+  local findings = {}
+  local st = rpc(sut.api, HEALTH_CHECK, { service = "" })
+  if not st.ok then
+    findings[#findings + 1] = HEALTH_CHECK .. " answered " .. status_text(st)
+      .. "; grpc.health.v1.Health must be served, and described by reflection"
+  else
+    local status = st.response and st.response.status
+    if status ~= "SERVING" and status ~= 1 then
+      findings[#findings + 1] = HEALTH_CHECK .. " reports " .. tostring(status) .. ", not SERVING"
+    end
+  end
+  for _, f in ipairs(p6m.service.probes.health(sut)) do findings[#findings + 1] = f end
+  return findings
+end
+
+p6m.grpc.probes["grpc-reflection"] = function(sut)
+  local s, m = surface(sut)
+  local ok, client = pcall(grpc.client, sut.service_url)
+  if not ok then
+    return { "no server reflection on the gRPC port: a client with no .proto can't connect ("
+      .. first_line(client) .. ")" }
+  end
+  local findings = {}
+  -- List changes nothing, so it is the rpc that shows reflection describes S2's service.
+  local st = rpc(client, m.list, {})
+  if st.code == "Unresolved" then
+    findings[#findings + 1] = "reflection doesn't describe " .. s.full_service .. ": " .. tostring(st.message)
+  end
+  local h = rpc(client, HEALTH_CHECK, { service = "" })
+  if h.code == "Unresolved" then
+    findings[#findings + 1] = "reflection doesn't describe grpc.health.v1.Health: " .. tostring(h.message)
+  end
+  return findings
+end
+
+p6m.grpc.probes["grpc-create"] = function(sut)
+  local findings = {}
+  grpc_create(sut, "widget", findings)
+  return findings
+end
+
+p6m.grpc.probes["grpc-read"] = function(sut)
+  local findings = {}
+  local e = grpc_create(sut, "readable", findings)
+  if not e then return findings end
+  local _, m = surface(sut)
+  local st = rpc(sut.api, m.get, { id = e.id })
+  if not st.ok then
+    findings[#findings + 1] = short(m.get) .. " answered " .. status_text(st) .. ", not OK"
+  elseif type(st.response) ~= "table" or tostring(st.response.id) ~= tostring(e.id)
+    or st.response.display_name ~= "readable" then
+    findings[#findings + 1] = short(m.get) .. " answered a different entity (id or display_name)"
+  end
+  return findings
+end
+
+p6m.grpc.probes["grpc-list"] = function(sut)
+  local findings = {}
+  local a = grpc_create(sut, "listed-a", findings)
+  local b = grpc_create(sut, "listed-b", findings)
+  if not (a and b) then return findings end
+  local _, m = surface(sut)
+  local st = rpc(sut.api, m.list, {})
+  if not st.ok then
+    findings[#findings + 1] = short(m.list) .. " answered " .. status_text(st) .. ", not OK"
+    return findings
+  end
+  local items = type(st.response) == "table" and st.response.items
+  if type(items) ~= "table" then
+    findings[#findings + 1] = short(m.list) .. " answered no `items` list"
+    return findings
+  end
+  for _, want in ipairs({ a, b }) do
+    local found = false
+    for _, it in ipairs(items) do
+      if type(it) == "table" and tostring(it.id) == tostring(want.id) then found = true end
+    end
+    if not found then
+      findings[#findings + 1] = short(m.list) .. " `items` is missing created entity " .. tostring(want.id)
+    end
+  end
+  return findings
+end
+
+p6m.grpc.probes["grpc-update"] = function(sut)
+  local findings = {}
+  local e = grpc_create(sut, "before", findings)
+  if not e then return findings end
+  local _, m = surface(sut)
+  local st = rpc(sut.api, m.update, { id = e.id, display_name = "after" })
+  if not st.ok then
+    findings[#findings + 1] = short(m.update) .. " answered " .. status_text(st) .. ", not OK"
+  elseif type(st.response) ~= "table" or st.response.display_name ~= "after" then
+    findings[#findings + 1] = short(m.update) .. " didn't answer the entity with the new display_name"
+  end
+  local later = rpc(sut.api, m.get, { id = e.id })
+  if not later.ok or type(later.response) ~= "table" or later.response.display_name ~= "after" then
+    findings[#findings + 1] = "a later " .. short(m.get) .. " doesn't show the update"
+  end
+  return findings
+end
+
+p6m.grpc.probes["grpc-delete"] = function(sut)
+  local findings = {}
+  local e = grpc_create(sut, "doomed", findings)
+  if not e then return findings end
+  local _, m = surface(sut)
+  local st = rpc(sut.api, m.delete, { id = e.id })
+  if not st.ok then
+    findings[#findings + 1] = short(m.delete) .. " answered " .. status_text(st) .. ", not OK"
+  end
+  local later = rpc(sut.api, m.get, { id = e.id })
+  if later.code ~= "NotFound" then
+    findings[#findings + 1] = "a later " .. short(m.get) .. " answered " .. status_text(later) .. ", not NotFound"
+  end
+  return findings
+end
+
+p6m.grpc.probes["grpc-not-found"] = function(sut)
+  local findings = {}
+  local _, m = surface(sut)
+  local nobody = random_uuid()
+  for _, c in ipairs({
+    { m.get, { id = nobody } },
+    { m.update, { id = nobody, display_name = "nobody" } },
+    { m.delete, { id = nobody } },
+  }) do
+    local st = rpc(sut.api, c[1], c[2])
+    if st.code ~= "NotFound" then
+      findings[#findings + 1] = short(c[1]) .. " of an unknown id answered " .. status_text(st) .. ", not NotFound"
+    end
+  end
+  return findings
+end
+
+p6m.grpc.probes["grpc-ports-from-env"] = function(sut)
+  local findings = {}
+  local _, m = surface(sut)
+  local ok, client = pcall(grpc.client, sut.service_url)
+  local st = ok and rpc(client, m.list, {}) or { ok = false, code = "Unavailable", message = first_line(client) }
+  if not st.ok then
+    findings[#findings + 1] = "nothing answered " .. short(m.list) .. " on GRPC_PORT (" .. status_text(st) .. ")"
+  end
+  for _, f in ipairs(p6m.service.probes.management_port(sut)) do findings[#findings + 1] = f end
+  return findings
+end
+
+-- ── The hermetic checks, under their gRPC claim ids ─────────────────────────────────────────────
+
+p6m.grpc.checks = {}
+for _, rule in ipairs({ "manifest-env", "readiness-probe", "ci-build", "ci-image", "ci-publish", "ci-promote",
+  "deploy-loop-on-demand", "deploy-loop-scheduled", "deploy-loop-suite", "deploy-loop-gated" }) do
+  p6m.grpc.checks["grpc-" .. rule] = function(root, spec, language)
+    return p6m.service.checks[rule](root, { transport = GRPC, spec = spec, language = language })
+  end
+end
+
+-- ── The group ────────────────────────────────────────────────────────────────────────────────────
+
+local GRPC_API_TESTS = {
+  { "grpc-health", "grpc.health.v1 answers SERVING, and the management port answers health" },
+  { "grpc-reflection", "reflection describes the service and grpc.health.v1" },
+  { "grpc-create", "Create answers OK with the entity: id, display_name echoed" },
+  { "grpc-read", "Get by id answers the entity" },
+  { "grpc-list", "List's items hold every created entity" },
+  { "grpc-update", "Update changes the entity and a later Get shows it" },
+  { "grpc-delete", "Delete answers OK and the entity is gone" },
+  { "grpc-not-found", "an unknown id is NOT_FOUND to Get, Update and Delete" },
+}
+
+--- §1, API probes, against a booted sut (`p6m.sut`, transport "grpc", persistence selected).
+function p6m.grpc.api(g, sut_fixture)
+  for _, c in ipairs(GRPC_API_TESTS) do
+    p6m.service.test(g, GRPC, "gRPC: " .. c[2], c[1]:sub(6),
+      function(t) return p6m.grpc.probes[c[1]](t:use(sut_fixture)) end)
+  end
+end
+
+--- §2, the runtime contract: the live sut, plus the rendered project's manifest and Dockerfile.
+function p6m.grpc.runtime(g, sut_fixture, project_fixture, spec)
+  p6m.service.test(g, GRPC, "gRPC: listens on GRPC_PORT and MANAGEMENT_PORT", "ports-from-env",
+    function(t) return p6m.grpc.probes["grpc-ports-from-env"](t:use(sut_fixture)) end)
+  p6m.service.runtime(g, GRPC, sut_fixture, project_fixture, spec)
+end
+
+--- §3, the rendered CI's shape.
+function p6m.grpc.ci(g, project_fixture, spec, language)
+  p6m.service.ci(g, GRPC, project_fixture, spec, language)
+end
+
+--- §4, the deploy loop, on the archetype repository at `root`.
+function p6m.grpc.deploy_loop(g, root, language)
+  p6m.service.deploy_loop(g, GRPC, root, language)
+end
+
+--- The whole gRPC contract in one call.
+---@param o { language: string|table, spec: table, sut: any, project: any, root: string? }
+function p6m.grpc.contract(g, o)
+  assert(o and o.spec and o.sut and o.project, "p6m.grpc.contract needs { language, spec, sut, project }")
+  local lang = p6m.grpc.language(o.language)
+  p6m.grpc.api(g, o.sut)
+  p6m.grpc.runtime(g, o.sut, o.project, o.spec)
+  p6m.grpc.ci(g, o.project, o.spec, lang)
+  p6m.grpc.deploy_loop(g, o.root or ".", lang)
 end
 
 return p6m
