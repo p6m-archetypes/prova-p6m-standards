@@ -328,8 +328,8 @@ tag-driven where every other ecosystem's rewrites a manifest field).
 `YP6M-3071/align-build-workflow-with-docker-release`, rust during the S10 work. The §1 survey line
 saying otherwise is dated 2026-07-22 and simply predates both. Flagging that explicitly because it
 is a trap: that row still reads "golang/java/rust build only", and a local checkout that predates
-those merges reproduces the same wrong conclusion. **Check the org's `dev`, not §1 and not a working
-copy**, before deciding this work is outstanding.
+those merges reproduces the same wrong conclusion. **Check each repo's `main`, not §1 and not a
+working copy**, before deciding this work is outstanding.
 
 ### S10 — CI parity (DRAFT 2026-07-23)
 **Every command the rendered project's own CI invokes must succeed on a fresh clone with only
