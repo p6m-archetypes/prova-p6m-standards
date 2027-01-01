@@ -31,10 +31,11 @@ local id = p6m.identity{ project = "customer-service", entity = "customer" }
 local SURFACE = p6m.api.grpc_surface(id)
 local SVC = SURFACE.full_service -- customer_service.CustomerService
 
--- S2's service as the six archetypes render it (surveyed 2026-12-31): the entity returned
--- directly, an empty Delete response, `items` in the List response. `package` is a parameter so a
--- case can serve a service reflection describes under another name.
-local function service_proto(package)
+-- S2's service as the contract states it: the entity returned directly, an empty Delete response,
+-- `items` and nothing else in the List response (no paging, decided 2027-01-01). `package` is a
+-- parameter so a case can serve a service reflection describes under another name; `paging` adds
+-- a `next_page_token` to the List response, as three archetypes' protos declared it.
+local function service_proto(package, paging)
   return table.concat({
     'syntax = "proto3";',
     "package " .. package .. ";",
@@ -49,7 +50,8 @@ local function service_proto(package)
     "message CreateCustomerRequest { string display_name = 1; }",
     "message GetCustomerRequest { string id = 1; }",
     "message ListCustomersRequest {}",
-    "message ListCustomersResponse { repeated Customer items = 1; string next_page_token = 2; }",
+    "message ListCustomersResponse { repeated Customer items = 1;"
+      .. (paging and " string next_page_token = 2;" or "") .. " }",
     "message UpdateCustomerRequest { string id = 1; string display_name = 2; }",
     "message DeleteCustomerRequest { string id = 1; }",
     "message DeleteCustomerResponse {}",
@@ -73,7 +75,7 @@ local function fake_service(t, breaks)
   local dir = t:tempdir("grpc-fake-protos")
   local package = breaks.other_package and "someone_else" or SURFACE.package
   local protos = { dir .. "/service.proto" }
-  fs.write(protos[1], service_proto(package))
+  fs.write(protos[1], service_proto(package, breaks.paging_declared or breaks.paging_filled))
   if not breaks.health_undescribed then
     protos[2] = dir .. "/health.proto"
     fs.write(protos[2], HEALTH_PROTO)
@@ -112,8 +114,12 @@ local function fake_service(t, breaks)
     for _, rid in ipairs(order) do
       if store[rid] then items[#items + 1] = { id = rid, display_name = store[rid].display_name } end
     end
-    if breaks.list_empty or #items == 0 then return { response = { next_page_token = "" } } end
-    return { response = { items = items } }
+    local answer = {}
+    if not breaks.list_empty and #items > 0 then answer.items = items end
+    -- Declared and left unset, the field still reaches the caller: the client decodes from the
+    -- reflected schema, so a declared string field arrives as "".
+    if breaks.paging_filled then answer.next_page_token = "page-2" end
+    return { response = answer }
   end)
 
   m:on{ method = S .. "/UpdateCustomer" }:reply(function(call)
@@ -170,6 +176,8 @@ local API_CASES = {
   { claim = "grpc-create", breaks = { other_package = true }, says = "CreateCustomer" },
   { claim = "grpc-read", breaks = { read_wrong = true }, says = "display_name" },
   { claim = "grpc-list", breaks = { list_empty = true }, says = "items" },
+  { claim = "grpc-list", breaks = { paging_declared = true }, says = "next_page_token" },
+  { claim = "grpc-list", breaks = { paging_filled = true }, says = "next_page_token" },
   { claim = "grpc-update", breaks = { update_lost = true }, says = "later GetCustomer" },
   { claim = "grpc-delete", breaks = { delete_code = "Internal" }, says = "Internal" },
   { claim = "grpc-delete", breaks = { delete_kept = true }, says = "NotFound" },

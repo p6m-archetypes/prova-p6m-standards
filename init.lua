@@ -2702,7 +2702,7 @@ p6m.service = {}
 --- where the claims live, `port_env` is the variable the manifest injects for the service port,
 --- `port_protocol` (when set) is the protocol the manifest must publish the service port with, and
 --- `deploy_hour` is the UTC hour the weekly deploy loop starts (docs/design/transports/grpc.md,
---- "Open questions"). REST leaves `port_protocol` unset, as its group never checked it.
+--- "Decided"). REST leaves `port_protocol` unset, as its group never checked it.
 p6m.service.TRANSPORTS = {
   rest = { name = "rest", label = "REST", doc = "docs/design/transports/rest.md", port_env = "SERVER_PORT",
     deploy_hour = 6 },
@@ -3788,6 +3788,18 @@ p6m.grpc.probes["grpc-list"] = function(sut)
     findings[#findings + 1] = short(m.list) .. " answered no `items` list"
     return findings
   end
+  -- No paging (decided 2027-01-01). The client decodes from the reflected schema, so a field the
+  -- proto declares reaches this table even when the service never sets it ("" for a string): a
+  -- paging field seen here is one the proto declares, filled or not.
+  local paging = {}
+  for k in pairs(st.response) do
+    if type(k) == "string" and k:lower():find("page", 1, true) then paging[#paging + 1] = k end
+  end
+  table.sort(paging)
+  for _, k in ipairs(paging) do
+    findings[#findings + 1] = short(m.list) .. "'s response declares the paging field `" .. k
+      .. "`; List returns every entity unpaged, so the proto declares no paging fields"
+  end
   for _, want in ipairs({ a, b }) do
     local found = false
     for _, it in ipairs(items) do
@@ -3880,7 +3892,7 @@ local GRPC_API_TESTS = {
   { "grpc-reflection", "reflection describes the service and grpc.health.v1" },
   { "grpc-create", "Create answers OK with the entity: id, display_name echoed" },
   { "grpc-read", "Get by id answers the entity" },
-  { "grpc-list", "List's items hold every created entity" },
+  { "grpc-list", "List holds every created entity, unpaged" },
   { "grpc-update", "Update changes the entity and a later Get shows it" },
   { "grpc-delete", "Delete answers OK and the entity is gone" },
   { "grpc-not-found", "an unknown id is NOT_FOUND to Get, Update and Delete" },
