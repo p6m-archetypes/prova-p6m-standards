@@ -363,6 +363,8 @@ local PROJECT_CASES = {
     says = "GRPC_PORT", label = "a GRPC_PORT the render wasn't answered with" },
   { claim = "grpc-manifest-env", edits = { [APP] = sub("      %- protocol: grpc\n", "      - protocol: http\n") },
     says = "protocol", label = "a service port published as http" },
+  { claim = "grpc-manifest-env", edits = { [APP] = sub("      %- protocol: grpc\n        port: 50051", "      - port: 50051") },
+    says = "protocol (none)", label = "a service port published with no protocol" },
   { claim = "grpc-manifest-env", edits = { [APP] = sub('LOGGING_STRUCTURED: "true"', 'LOGGING_STRUCTURED: "false"') },
     says = "LOGGING_STRUCTURED", label = "unstructured logging" },
   { claim = "grpc-manifest-env", edits = { [".platform/docker/prd/Dockerfile"] = sub("EXPOSE 50051\n", "") },

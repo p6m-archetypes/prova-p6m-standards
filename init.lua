@@ -2927,7 +2927,7 @@ p6m.service.checks["manifest-env"] = function(root, o)
   end
   local published = {}
   for _, p in ipairs((app.spec and app.spec.deployment and app.spec.deployment.ports) or {}) do
-    published[tonumber(p.port) or -1] = p.protocol or true
+    published[tonumber(p.port) or -1] = p.protocol or "(none)"
   end
   if T.port_protocol and published[spec.service_port]
     and published[spec.service_port] ~= T.port_protocol then
