@@ -101,7 +101,11 @@ and `display_name`.
 
 <!-- claim: grpc-list -->
 `List{Entity}s` with an empty request answers `OK` and a response whose `items` holds every
-entity created so far. Other response fields (a `next_page_token`) are allowed and not read.
+entity created so far, with no paging: the response declares no paging field (no
+`next_page_token`, filled or not). Prova's client decodes the response from the schema reflection
+serves, so a field the proto declares reaches the probe even when the service never sets it, and
+any response field whose name contains `page` is a finding. A proto doesn't declare paging fields
+it doesn't fill; paging, if it's ever wanted, gets its own claim.
 
 <!-- claim: grpc-update -->
 `Update{Entity}` with `{ id, display_name }` answers `OK` and the entity with the new
@@ -139,6 +143,11 @@ On `SIGTERM` the service stops by itself and exits `0` within 10 seconds, well i
 default 30-second grace period. The proof boots the production image, waits for readiness, sends
 `SIGTERM` with `docker stop -t 10`, and reads the exit code. A process that ignores the signal is
 killed at 10 seconds and exits `137`.
+
+Exit `0` holds for every language, the JVM included. A JVM stopped by `SIGTERM` runs its shutdown
+hooks and then exits `143` unless a hook ends the process with status `0` (for example, Spring
+Boot's graceful shutdown completing and the application exiting `0`). Reporting `143` as clean
+would make the rule mean something different per language.
 
 Structured logging, metrics and the `LOGGING_STRUCTURED` toggle are S4 to S6 in
 `docs/standards.md`, held by `p6m.standards.runtime`. This group doesn't restate them.
@@ -195,8 +204,9 @@ The night is the language's, shared with its REST archetype. The hour is two hou
 06:00, because a language's REST and gRPC loops live in different repositories, GitHub's
 concurrency group doesn't span repositories, and the REST loop's job times out at 60 minutes.
 Starting both at 06:00 would put two loops on the shared ArgoCD and `.platform` repository at
-once, which is what the one-night-per-language schedule exists to prevent. The hour is an open
-question (below).
+once, which is what the one-night-per-language schedule exists to prevent. Decided 2027-01-01
+(below). It relies on the REST loop finishing within its 60-minute job timeout, which each REST
+archetype's `e2e.yaml` sets.
 
 <!-- claim: grpc-deploy-loop-suite -->
 `prova.toml` declares the `deploy` package at `p6m-archetypes/prova-p6m-deploy-loop@v1` and an
@@ -224,16 +234,17 @@ switch and fails if thrown.
 
 Surveyed 2026-12-31 from each archetype's `main` by reading source; nothing was rendered or run
 for this table except dotnet (see the adoption PR). "Yes" means the source meets the rule as
-written; it isn't a proof.
+written; it isn't a proof. Each "no" is that archetype's adoption work.
 
 | Claim | dotnet | golang | java | python | rust | typescript |
 |---|---|---|---|---|---|---|
 | `grpc-health` | yes | yes | unverified (the gRPC health service comes from the starter's default) | yes | no: reflection doesn't describe health, so no reflection client can call it | yes |
 | `grpc-reflection` | yes | yes | yes | yes (`v1alpha`) | no: describes S2's service only (`v1`) | yes |
-| `grpc-create`, `-read`, `-list`, `-update`, `-delete`, `-not-found` | yes | yes | yes | yes | yes | yes |
+| `grpc-create`, `-read`, `-update`, `-delete`, `-not-found` | yes | yes | yes | yes | yes | yes |
+| `grpc-list` | yes, after `next_page_token` was removed (adoption PR) | yes | yes | no: the proto declares `next_page_token` | yes | no: the proto declares `next_page_token` |
 | `grpc-ports-from-env` | yes | yes | yes | yes | yes | yes |
 | `grpc-manifest-env`, `grpc-readiness-probe` | yes (one shared manifests library renders all six) | yes | yes | yes | yes | yes |
-| `grpc-graceful-shutdown` | yes, by the .NET host (to be run) | yes, explicit | unverified: a JVM stopped by SIGTERM often exits `143` | no: no handler | no: handles Ctrl-C (SIGINT) only | no: no handler |
+| `grpc-graceful-shutdown` | yes, by the .NET host (run: exits `0`) | yes, explicit | unverified: no shutdown hook exits `0`, and a JVM stopped by SIGTERM otherwise exits `143` | no: no handler | no: handles Ctrl-C (SIGINT) only | no: no handler |
 | `grpc-ci-*` | yes | yes | yes | yes | yes | yes |
 | `grpc-deploy-loop-*` | no loop yet | no loop yet | no loop yet | no loop yet | no loop yet | no loop yet |
 
@@ -247,31 +258,32 @@ is why §1 boots with persistence selected, as REST's does.
 
 - **Service shape** (surveyed 2026-12-31). All six return the entity itself from Create, Get and
   Update, an empty `Delete{Entity}Response` from Delete, and `items` from List, with an empty List
-  request. The claims state that shape; nothing in it changes a render.
+  request. The claims state that shape.
+- **List is unpaged** (the User, 2027-01-01). List returns every entity, and a proto declares no
+  paging field it doesn't fill, so `next_page_token` goes. It was declared and never filled in
+  three protos (dotnet, python, typescript); dotnet drops it in its adoption, python and
+  typescript when they adopt. Paging, if it's ever wanted, gets its own claim.
+- **The gRPC loop starts at 08:00 UTC on the language's REST night** (the User, 2027-01-01). Two
+  hours after REST's 06:00, so a language's two loops don't share the cluster. It relies on the REST
+  loop finishing within its 60-minute job timeout; a REST run that starts late or overruns can
+  still overlap. `p6m.service.TRANSPORTS.grpc.deploy_hour`. GraphQL, when it comes, needs its own
+  hour.
+- **SIGTERM exits `0` in every language** (the User, 2027-01-01). A JVM exits `0` from a shutdown
+  hook (for example, Spring Boot's graceful shutdown); `143` is not accepted. java stays unverified
+  until its adoption runs the proof.
 - **Reflection and `grpc.health.v1` on the service port** are S2's, decided 2026-07-22. This
   contract only adds that reflection must describe the health service too, because that's what
   lets a caller with no `.proto` (grpcurl, Prova) check health.
 - **Readiness stays HTTP on the management port**, as for REST and as S5 states. The manifest
   library renders it that way for all six.
 
+## Not required (yet)
+
+- **`INVALID_ARGUMENT` for an empty `display_name` on Create** (the User, 2027-01-01: a follow-up,
+  not this contract). None of the six rejects it today; each creates an entity with an empty name.
+  When it's wanted, it becomes its own claim.
+
 ## Open questions for the User
 
-Each of these is left open. Where the contract had to choose, it took the option that changes no
-render and keeps all six passable, and the choice is named.
-
-1. **The gRPC loop's start hour.** The inherited decision is "one night per language, about 06:00
-   UTC", made when only REST had a loop. A language's REST and gRPC archetypes would then start on
-   the same night at the same hour in two repositories. The contract uses 08:00 UTC for gRPC
-   (`p6m.service.TRANSPORTS.grpc.deploy_hour`). Alternatives: both at 06:00 and accept the overlap;
-   gRPC on its own nights (there are only seven); or a cross-repository lease. GraphQL, when it
-   comes, needs the same answer.
-2. **Empty `display_name` on Create.** None of the six rejects it; all create an entity with an
-   empty name. The contract doesn't claim `INVALID_ARGUMENT` for it. Should it?
-3. **`next_page_token`.** Three protos (dotnet, python, typescript) declare it and never fill it;
-   three don't declare it. No one paginates. The contract doesn't read it. Drop it, or specify
-   paging?
-4. **SIGTERM exit code for the JVM.** The inherited rule is exit `0`. A JVM that runs its shutdown
-   hooks on SIGTERM and then exits `143` stopped cleanly by its own lights. Keep `0` (java adds an
-   explicit exit), or accept `143`? Not measured yet.
-5. **Reflection in production.** S2 serves reflection on the service port in every environment.
+1. **Reflection in production.** S2 serves reflection on the service port in every environment.
    Some teams turn it off in production because it publishes the schema. The contract follows S2.
